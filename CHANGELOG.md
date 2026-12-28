@@ -1,5 +1,87 @@
 # Changelog
 
+## [1.13.0] - 2026-12-28
+
+A much better audiobook and listening player. This release sums up 1.12.0 to 1.12.5; details below.
+
+- **Audiobooks**: speeds from 0.5x to 3.0x in 0.1 steps, remembered per file or podcast, chapter list, time left, sleep at end of chapter, smart rewind, series that continue on their own, `pocketcli upload`
+- **Up Next**: autoplay, add episodes and files, reorder, shuffle and clear
+- **Sync**: follows progress made on other devices and no longer overwrites it while paused
+- **Control**: `pocketcli play | pause | next | seek | status`, media keys through mpv-mpris
+- **Interface**: History tab, stars, volume and voice boost, `terminal` theme, keys grouped by use, layout that follows the terminal size
+
+## [1.12.5] - 2026-12-28
+
+### Changed
+- Keys are grouped by use (Playback, Sound, Episodes and files, Up Next, Getting around); `?` shows two columns on wide terminals and one scrolling column on narrow ones
+- The bottom bar shows the few keys that matter on the current tab, and as many as fit
+- The layout follows the terminal size: titles use the free width, side columns and the player panel shrink, and tabs collapse to numbers
+
+### Fixed
+- Lines no longer wrap or spill out of menus in small terminals
+
+## [1.12.4] - 2026-12-28
+
+### Added
+- `a` / `A` add uploaded files to Up Next from the Files tab
+- Up Next tab: `K` / `J` move an item, `R` shuffles and `X` clears the queue; the current item stays first
+
+### Changed
+- `←` jumps back 15 seconds, as the web player does; `→` still jumps forward 30
+
+## [1.12.3] - 2026-12-28
+
+### Added
+- `C` opens the chapter list; the player shows the time left in the chapter and in total, at your speed
+- Sleep timer: end of chapter
+- When a numbered book ends, the next one in the series starts
+- `pocketcli upload` and `pocketcli files`; the Files tab shows the space used
+- The book you play becomes the current item of Up Next, so the phone and web show it
+
+### Changed
+- Speeds go from 0.5x to 3.0x in 0.1 steps, and each uploaded file remembers its own
+- Resuming backs up more the longer you were away (up to 30 seconds)
+- A book is never followed by a podcast
+
+### Fixed
+- While paused, the position was sent again every 30 seconds and on quit, which could undo what you had listened to on another device
+- Playing a file, or resuming after a pause, could continue from an old position when another device had moved on
+
+## [1.12.2] - 2026-12-28
+
+### Added
+- `pocketcli play`, `pause`, `toggle`, `next` and `seek` control the running player; `pocketcli status --watch` prints each change
+- The speed is remembered for each podcast (on this computer)
+- `terminal` theme, which uses the terminal's own colors; user themes can name them too
+- Podcasting 2.0 chapters, for episodes whose audio has none
+- The JSON status includes the volume
+
+## [1.12.1] - 2026-12-28
+
+### Added
+- When an episode ends, the next item in Up Next starts; `c` turns this off
+- `m` marks an episode or file as played or not played
+- `+` / `-` set the volume (up to 150%), `M` mutes, `v` boosts quiet voices
+
+### Changed
+- Episode lists are newest first, whatever order the feed uses
+
+### Fixed
+- With skip silence on, stopping mpv from outside marked the episode as played
+- Episodes played from Up Next started at the beginning, and the list showed no length: the saved position is now read
+- Items shorter than 30 seconds showed as played before being started
+
+## [1.12.0] - 2026-11-06
+
+### Added
+- **History tab** (`8`): your Pocket Casts listening history, most recent first
+- `s` stars or unstars the selected episode; starred episodes show `★` in every list. The episode's played status is sent along, so starring never resets it
+- `pocketcli status` prints what the running player is doing in one line, and `pocketcli status --json` as JSON, for status bars and desktop widgets
+- Media keys and MPRIS widgets work through [mpv-mpris](https://github.com/hoyon/mpv-mpris) when it is installed; pausing or resuming from outside pocketcli is synced to Pocket Casts like `Space`
+
+### Changed
+- Stopping mpv from outside (for example MPRIS Stop) shows "Stopped" instead of an error
+
 ## [1.11.3] - 2026-11-06
 
 ### Added

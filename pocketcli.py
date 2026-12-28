@@ -4,8 +4,8 @@ pocketcli - Terminal client for Pocket Casts
 Browse podcasts, play episodes, sync progress bidirectionally.
 """
 
-VERSION = "1.11.3"
-BUILD   = "2026-11-06"
+VERSION = "1.13.0"
+BUILD   = "2026-12-28"
 
 import os
 import re
@@ -19,11 +19,12 @@ import subprocess
 import configparser
 import threading
 import random
+import uuid as uuidlib
 import html
 import unicodedata
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -50,6 +51,9 @@ FILE_PODCAST_UUID = "da7aba5e-f11e-f11e-f11e-da7aba5ef11e"
 # Resume rules. A position inside the first RESUME_MIN seconds is not worth
 # resuming, a resumed episode backs up RESUME_REWIND seconds for context, and
 # an episode stopped inside its last PLAYED_TAIL seconds counts as played.
+SEEK_BACK     = 15     # the same jumps as the web player
+SEEK_FORWARD  = 30
+
 RESUME_MIN    = 15
 RESUME_REWIND = 5
 PLAYED_TAIL   = 60
@@ -62,6 +66,93 @@ def _runtime_dir():
         return d
     return tempfile.gettempdir()
 
+def status_path():
+    """Where the running player writes its state for `pocketcli status`."""
+    return Path(_runtime_dir()) / "pocketcli-status.json"
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def read_status():
+    """State of the running player, or {"state": "off"} when none runs."""
+    try:
+        data = json.loads(status_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"state": "off"}
+    if not isinstance(data, dict) or not _pid_alive(data.get("pid")):
+        return {"state": "off"}
+    return data
+
+
+def status_line(st):
+    """One line for status bars: ▶ Title - Podcast 12:34 / 56:00."""
+    if st.get("state") in (None, "off"):
+        return "pocketcli is not running"
+    if not st.get("title"):
+        return "pocketcli: nothing playing"
+    icon  = {"playing": "▶", "paused": "⏸"}.get(st.get("state"), "■")
+    pod   = f" - {st['podcast']}" if st.get("podcast") else ""
+    times = ""
+    if st.get("position") or st.get("duration"):
+        times = f"  {fmt_dur(st.get('position'))} / {fmt_dur(st.get('duration'))}"
+    return f"{icon} {st['title']}{pod}{times}"
+
+
+def control_path(pid):
+    """Socket a running player takes `pocketcli pause` and friends on."""
+    return Path(_runtime_dir()) / f"pocketcli-ctl-{int(pid)}.sock"
+
+
+def speed_index(speed):
+    """Index in SPEEDS closest to a speed."""
+    return min(range(len(SPEEDS)), key=lambda i: (abs(SPEEDS[i] - speed), -i))
+
+
+CONTROL_COMMANDS = ("play", "pause", "toggle", "next", "seek")
+
+
+def send_command(command):
+    """Hand a command to the running player. Returns None or an error."""
+    st = read_status()
+    if st.get("state") == "off":
+        return "pocketcli is not running"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(1)
+        sock.sendto(command.encode(), str(control_path(st["pid"])))
+    except OSError:
+        return "the running pocketcli does not take commands (restart it)"
+    finally:
+        sock.close()
+    return None
+
+
+def watch_status(as_json=False, interval=1.0):
+    """Print the player state each time it changes, until Ctrl-C."""
+    last = None
+    try:
+        while True:
+            st   = read_status()
+            line = json.dumps(st, ensure_ascii=False) if as_json else status_line(st)
+            if line != last:
+                print(line, flush=True)
+                last = line
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:
+        # The reader went away; keep Python from complaining on exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 # Tab definitions: (key, label, view, queue_mode)
 TABS = [
     ("1", "Podcasts",    "podcasts",  None),
@@ -71,6 +162,7 @@ TABS = [
     ("5", "Files",       "files",     None),
     ("6", "Discover",    "discover",  None),
     ("7", "Up Next",     "queue",     "up_next"),
+    ("8", "History",     "queue",     "history"),
 ]
 
 # Discover sub-modes
@@ -80,7 +172,15 @@ DISCOVER_MODES = [
     ("featured", "Featured"),
 ]
 
-SPEEDS      = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+SPEEDS      = [n / 10 for n in range(5, 31)]     # 0.5x to 3.0x
+# Versions up to 1.12.2 saved a position in this list instead of the speed
+_OLD_SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+
+VOLUME_STEP = 5
+VOLUME_MAX  = 150
+
+# Voice boost: evens out loudness so quiet voices come up
+BOOST_FILTER = "lavfi=[dynaudnorm=f=250:g=15:p=0.9]"
 
 SILENCE_FILTERS = {
     0: None,
@@ -91,6 +191,12 @@ SILENCE_FILTERS = {
     3: "lavfi=[silenceremove=start_periods=1:start_silence=0.15:start_threshold=-30dB:stop_periods=-1:stop_silence=0.15:stop_threshold=-30dB]",
 }
 
+def audio_filters(skip_silence, boost):
+    """The mpv --af value for the current settings, "" for none."""
+    chain = [SILENCE_FILTERS.get(skip_silence), BOOST_FILTER if boost else None]
+    return ",".join(f for f in chain if f)
+
+
 # ─────────────────────────────────────────────
 # Key registry
 # ─────────────────────────────────────────────
@@ -100,9 +206,15 @@ SILENCE_FILTERS = {
 # and `pocketcli --keys` (the README tables) all read it, so they cannot drift
 # apart. To add a key: add a row here and an _act_<name> method on PocketTUI.
 
-SEC_NAV    = "Navigation"
-SEC_PLAYER = "Player"
-SEC_OTHER  = "Other"
+# Keys are grouped by what you want to do
+SEC_PLAY  = "Playback"
+SEC_SOUND = "Sound"
+SEC_LIB   = "Episodes and files"
+SEC_QUEUE = "Up Next"
+SEC_NAV   = "Getting around"
+SECTIONS  = (SEC_PLAY, SEC_SOUND, SEC_LIB, SEC_QUEUE, SEC_NAV)
+# The ? overlay on a wide terminal: these groups side by side
+HELP_COLUMNS = ((SEC_PLAY, SEC_LIB), (SEC_SOUND, SEC_QUEUE, SEC_NAV))
 
 
 def _bind(keys, action, arg=None):
@@ -114,107 +226,173 @@ class KeyRow:
     """One line of the keymap.
 
     section      heading it is listed under
-    label, desc  how the key and its action read in the keymap overlay
+    label, desc  how the key and its action read in the README tables
+    short        fewer words for the ? overlay, "" to leave the row out of it
+    key          the key as the overlay shows it (default: label)
     binds        list of _bind(); empty for keys handled by the input loop itself
     views        views where the key is active (None = everywhere); the Up Next
                  tab counts as its own view, "upnext" (see PocketTUI._ctx)
     needs        "mpv" when the key only works while something is playing
-    badge        short text for the footer hint row (None = not shown there)
-    badge_views  views whose footer shows the badge (default: same as views)
     pbadge       short text for the player hint row (None = not shown there)
-    blabel       short key label for badges (default: label)
-    help         False for rows that only exist to feed a badge
+    blabel       short key label for that row (default: label)
     """
-    __slots__ = ("section", "label", "desc", "binds", "views", "needs",
-                 "badge", "badge_views", "pbadge", "blabel", "help")
+    __slots__ = ("section", "label", "desc", "short", "key", "binds", "views",
+                 "needs", "pbadge", "blabel")
 
-    def __init__(self, section, label, desc, binds=(), views=None, needs=None,
-                 badge=None, badge_views=None, pbadge=None, blabel=None, help=True):
+    def __init__(self, section, label, desc, short="", key="", binds=(), views=None,
+                 needs=None, pbadge=None, blabel=None):
         self.section     = section
         self.label       = label
         self.desc        = desc
         self.binds       = list(binds)
         self.views       = views
         self.needs       = needs
-        self.badge       = badge
-        self.badge_views = badge_views if badge_views is not None else views
+        self.short       = short              # text in the ? overlay, "" to omit
+        self.key         = key or label.replace(" / ", " ")   # key shown there
         self.pbadge      = pbadge
         self.blabel      = blabel or label
-        self.help        = help
 
 
 _ENTER = (curses.KEY_ENTER, 10, 13)
 
 KEYMAP = [
-    # ── Navigation ──
-    KeyRow(SEC_NAV, "Tab",       "Focus: content, tab bar, sub-menu"),
-    KeyRow(SEC_NAV, "Shift+Tab", "Focus: reverse direction"),
-    KeyRow(SEC_NAV, "← →",       "Move between tabs or sub-menu items when focused"),
-    KeyRow(SEC_NAV, f"1-{len(TABS)}", "Jump directly to tab",
-           binds=[_bind([key], "tab", i) for i, (key, _, _, _) in enumerate(TABS)]),
-    KeyRow(SEC_NAV, "↑↓ / j k",  "Navigate list",
-           binds=[_bind([curses.KEY_DOWN, "j"], "move", 1), _bind([curses.KEY_UP, "k"], "move", -1)],
-           badge="navigate", blabel="↑↓"),
-    KeyRow(SEC_NAV, "PgUp PgDn", "Jump page",
-           binds=[_bind([curses.KEY_NPAGE], "page", 1), _bind([curses.KEY_PPAGE], "page", -1)]),
-    KeyRow(SEC_NAV, "Home End / g G", "Jump to top / bottom",
-           binds=[_bind([curses.KEY_HOME, "g"], "edge", -1), _bind([curses.KEY_END, "G"], "edge", 1)]),
-    KeyRow(SEC_NAV, "Enter",     "Open, play or subscribe to the selected item",
-           binds=[_bind(_ENTER, "select")]),
-    KeyRow(SEC_NAV, "Enter", "", views=("podcasts",),                  badge="open",      help=False),
-    KeyRow(SEC_NAV, "Enter", "", views=("episodes", "queue", "upnext", "files"), badge="play", help=False),
-    KeyRow(SEC_NAV, "Enter", "", views=("discover",),                  badge="subscribe", help=False),
-    KeyRow(SEC_NAV, "Esc",       "Back / close overlay / drop focus"),
-    KeyRow(SEC_NAV, "Esc",   "", views=("episodes",),                  badge="back",      help=False),
-    KeyRow(SEC_NAV, "Backspace / b", "Back to the podcast list (episode list)",
-           binds=[_bind([curses.KEY_BACKSPACE, 127, "b"], "back")], views=("episodes",)),
-    KeyRow(SEC_NAV, "/",         "Search episodes or discover podcasts",
-           binds=[_bind(["/"], "search")], views=("podcasts", "episodes", "discover"), badge="search"),
-    KeyRow(SEC_NAV, "d",         "Show episode description and chapters",
-           binds=[_bind(["d"], "describe")], views=("episodes", "queue"), badge="desc"),
-    KeyRow(SEC_NAV, "u",         "Unsubscribe from selected podcast (Podcasts tab)",
-           binds=[_bind(["u"], "unsubscribe")], views=("podcasts",), badge="unsub"),
-    KeyRow(SEC_NAV, "x",         "Delete selected file from cloud (Files tab)",
-           binds=[_bind(["x"], "delete_file")], views=("files",), badge="delete"),
-    KeyRow(SEC_NAV, "a / A",     "Add to Up Next: at the end / right after the current one",
-           binds=[_bind(["a"], "queue_add", "last"), _bind(["A"], "queue_add", "next")],
-           views=("episodes", "queue"), badge="up next", blabel="a/A"),
-    KeyRow(SEC_NAV, "x",         "Remove from Up Next (Up Next tab)",
-           binds=[_bind(["x"], "queue_remove")], views=("upnext",), badge="remove"),
-    KeyRow(SEC_NAV, "r",         "Reload the current list",
-           binds=[_bind(["r"], "reload")], views=("podcasts", "queue", "upnext", "files")),
-
-    # ── Player ──
-    KeyRow(SEC_PLAYER, "Space / p", "Play / Pause",
+    # ── Playback ──
+    KeyRow(SEC_PLAY, "Space / p", "Play / Pause", "Play / pause", key="Space",
            binds=[_bind([" ", "p"], "toggle_play")], pbadge="pause", blabel="Spc"),
-    KeyRow(SEC_PLAYER, "← →",    "Seek -30 / +30 seconds",
-           binds=[_bind([curses.KEY_RIGHT], "seek", 30), _bind([curses.KEY_LEFT], "seek", -30)],
-           needs="mpv", pbadge="±30s", blabel="←→"),
-    KeyRow(SEC_PLAYER, "n / N",  "Next / previous chapter",
+    KeyRow(SEC_PLAY, "← →",    f"Seek -{SEEK_BACK} / +{SEEK_FORWARD} seconds",
+           f"Back {SEEK_BACK}s / forward {SEEK_FORWARD}s",
+           binds=[_bind([curses.KEY_RIGHT], "seek", SEEK_FORWARD),
+                  _bind([curses.KEY_LEFT], "seek", -SEEK_BACK)],
+           needs="mpv", pbadge=f"-{SEEK_BACK}/+{SEEK_FORWARD}s", blabel="←→"),
+    KeyRow(SEC_PLAY, "] / [",  "Speed up / down", "Speed", key="[ ]",
+           binds=[_bind(["]"], "speed", 1), _bind(["["], "speed", -1)], pbadge="speed", blabel="[ ]"),
+    KeyRow(SEC_PLAY, "n / N",  "Next / previous chapter", "Next / prev chapter",
            binds=[_bind(["n"], "chapter", 1), _bind(["N"], "chapter", -1)],
            needs="mpv", pbadge="chapter", blabel="n/N"),
-    KeyRow(SEC_PLAYER, "] / [",  "Speed up / down",
-           binds=[_bind(["]"], "speed", 1), _bind(["["], "speed", -1)], pbadge="speed", blabel="] ["),
-    KeyRow(SEC_PLAYER, "S",      "Skip silence: off / normal / medium / aggressive",
-           binds=[_bind(["S"], "cycle_silence")], pbadge="silence"),
-    KeyRow(SEC_PLAYER, "z",      "Sleep timer (5 / 15 / 30 / 60 min)",
-           binds=[_bind(["z"], "sleep_menu")], pbadge="sleep"),
+    KeyRow(SEC_PLAY, "C",      "Chapter list: jump to any chapter", "Chapter list",
+           binds=[_bind(["C"], "chapter_list")], needs="mpv", pbadge="list"),
+    KeyRow(SEC_PLAY, "z",      "Sleep timer (5 / 15 / 30 / 60 min, or end of chapter)",
+           "Sleep timer", binds=[_bind(["z"], "sleep_menu")], pbadge="sleep"),
+    KeyRow(SEC_PLAY, "c",      "Continue with Up Next when an episode ends: on / off",
+           "Autoplay on/off", binds=[_bind(["c"], "autoplay")]),
 
-    # ── Other ──
-    KeyRow(SEC_OTHER, "t",       "Theme selector",
-           binds=[_bind(["t"], "themes")], badge="theme", badge_views=("podcasts",), pbadge="theme"),
-    KeyRow(SEC_OTHER, "?",       "Keymap overlay",
-           binds=[_bind(["?"], "keys")], badge="keys", pbadge="keys"),
-    KeyRow(SEC_OTHER, "q",       "Quit (saves position)", badge="quit", pbadge="quit"),
+    # ── Sound ──
+    KeyRow(SEC_SOUND, "+ / -", "Volume up / down (up to 150%)", "Volume", key="+ -",
+           binds=[_bind(["+", "="], "volume", 1), _bind(["-"], "volume", -1)]),
+    KeyRow(SEC_SOUND, "M",     "Mute / unmute", "Mute", binds=[_bind(["M"], "mute")]),
+    KeyRow(SEC_SOUND, "v",     "Voice boost: even out quiet voices", "Voice boost",
+           binds=[_bind(["v"], "boost")]),
+    KeyRow(SEC_SOUND, "S",     "Skip silence: off / normal / medium / aggressive",
+           "Skip silence", binds=[_bind(["S"], "cycle_silence")]),
+
+    # ── Episodes and files ──
+    KeyRow(SEC_LIB, "Enter",   "Open, play or subscribe to the selected item", "Open / play",
+           binds=[_bind(_ENTER, "select")]),
+    KeyRow(SEC_LIB, "d",       "Show episode description and chapters", "Description",
+           binds=[_bind(["d"], "describe")], views=("episodes", "queue")),
+    KeyRow(SEC_LIB, "m",       "Mark the selected episode as played / not played",
+           "Played / not played",
+           binds=[_bind(["m"], "mark_played")], views=("episodes", "queue", "upnext", "files")),
+    KeyRow(SEC_LIB, "s",       "Star / unstar the selected episode", "Star",
+           binds=[_bind(["s"], "star")], views=("episodes", "queue")),
+    KeyRow(SEC_LIB, "/",       "Search episodes or discover podcasts", "Search",
+           binds=[_bind(["/"], "search")], views=("podcasts", "episodes", "discover")),
+    KeyRow(SEC_LIB, "r",       "Reload the current list", "Reload",
+           binds=[_bind(["r"], "reload")], views=("podcasts", "queue", "upnext", "files")),
+    KeyRow(SEC_LIB, "u",       "Unsubscribe from selected podcast (Podcasts tab)", "Unsubscribe",
+           binds=[_bind(["u"], "unsubscribe")], views=("podcasts",)),
+    KeyRow(SEC_LIB, "x",       "Delete selected file from cloud (Files tab)", "Delete file",
+           binds=[_bind(["x"], "delete_file")], views=("files",)),
+
+    # ── Up Next ──
+    KeyRow(SEC_QUEUE, "a / A", "Add to Up Next: at the end / right after the current one",
+           "Add: last / next",
+           binds=[_bind(["a"], "queue_add", "last"), _bind(["A"], "queue_add", "next")],
+           views=("episodes", "queue", "files")),
+    KeyRow(SEC_QUEUE, "K / J", "Move the selected item up / down (Up Next tab)", "Move up / down",
+           binds=[_bind(["K"], "queue_move", -1), _bind(["J"], "queue_move", 1)],
+           views=("upnext",)),
+    KeyRow(SEC_QUEUE, "x",     "Remove from Up Next (Up Next tab)", "Remove one",
+           binds=[_bind(["x"], "queue_remove")], views=("upnext",)),
+    KeyRow(SEC_QUEUE, "R",     "Shuffle what is queued (Up Next tab)", "Shuffle",
+           binds=[_bind(["R"], "queue_confirm", "shuffle")], views=("upnext",)),
+    KeyRow(SEC_QUEUE, "X",     "Clear the queue, keeping the current item (Up Next tab)", "Clear",
+           binds=[_bind(["X"], "queue_confirm", "clear")], views=("upnext",)),
+
+    # ── Getting around ──
+    KeyRow(SEC_NAV, f"1-{len(TABS)}", "Jump directly to tab", "Tabs",
+           binds=[_bind([key], "tab", i) for i, (key, _, _, _) in enumerate(TABS)]),
+    KeyRow(SEC_NAV, "↑↓ / j k",  "Navigate list", "Move", key="↑↓ j k",
+           binds=[_bind([curses.KEY_DOWN, "j"], "move", 1), _bind([curses.KEY_UP, "k"], "move", -1)]),
+    KeyRow(SEC_NAV, "PgUp PgDn", "Jump page",
+           binds=[_bind([curses.KEY_NPAGE], "page", 1), _bind([curses.KEY_PPAGE], "page", -1)]),
+    KeyRow(SEC_NAV, "Home End / g G", "Jump to top / bottom", "Top / bottom", key="g G",
+           binds=[_bind([curses.KEY_HOME, "g"], "edge", -1), _bind([curses.KEY_END, "G"], "edge", 1)]),
+    KeyRow(SEC_NAV, "Tab",       "Focus: content, tab bar, sub-menu", "Focus tabs"),
+    KeyRow(SEC_NAV, "Shift+Tab", "Focus: reverse direction"),
+    KeyRow(SEC_NAV, "← →",       "Move between tabs or sub-menu items when focused"),
+    KeyRow(SEC_NAV, "Esc",       "Back / close overlay / drop focus", "Back"),
+    KeyRow(SEC_NAV, "Backspace / b", "Back to the podcast list (episode list)",
+           binds=[_bind([curses.KEY_BACKSPACE, 127, "b"], "back")], views=("episodes",)),
+    KeyRow(SEC_NAV, "t",         "Theme selector", "Theme", binds=[_bind(["t"], "themes")]),
+    KeyRow(SEC_NAV, "?",         "Keymap overlay", "This help", binds=[_bind(["?"], "keys")]),
+    KeyRow(SEC_NAV, "q",         "Quit (saves position)", "Quit"),
 ]
+
+# The bottom bar: the few keys that matter where you are
+FOOTER = {
+    "podcasts": [("Enter", "open"), ("/", "search"), ("u", "unsub"), ("r", "reload")],
+    "episodes": [("Enter", "play"), ("d", "desc"), ("a/A", "up next"), ("m", "played"), ("Esc", "back")],
+    "queue":    [("Enter", "play"), ("d", "desc"), ("a/A", "up next"), ("m", "played"), ("s", "star")],
+    "upnext":   [("Enter", "play"), ("K/J", "move"), ("x", "remove"), ("R", "shuffle"), ("X", "clear")],
+    "files":    [("Enter", "play"), ("a/A", "up next"), ("m", "played"), ("x", "delete")],
+    "discover": [("Enter", "subscribe"), ("/", "search"), ("Tab", "lists")],
+}
+FOOTER_ALWAYS = [("?", "keys"), ("q", "quit")]
+
+
+def badge_width(badge):
+    label, desc = badge
+    return text_width(label) + text_width(desc) + 4
+
+
+def fit_badges(badges, width, always=()):
+    """The leading badges that fit on one line, keeping room for `always`."""
+    room, out, tail = width - 1, [], []
+    for b in always:
+        if badge_width(b) <= room:
+            tail.append(b)
+            room -= badge_width(b)
+    for b in badges:
+        if badge_width(b) > room:
+            break
+        out.append(b)
+        room -= badge_width(b)
+    return out + tail
+
+
+def help_lines(sections):
+    """Lines of one overlay column: (key, text), with None text for headings."""
+    lines = []
+    for section in sections:
+        if lines:
+            lines.append(("", None))
+        lines.append((section.upper(), None))
+        lines += [(r.key, r.short) for r in KEYMAP if r.short and r.section == section]
+    return lines
+
+
+def player_height(rows):
+    """Rows the player panel takes: full, without its key line, or none."""
+    return 6 if rows >= 18 else 4 if rows >= 10 else 0
 
 
 def keymap_markdown():
     """The keymap as Markdown tables, one per section (used for the README)."""
     out = []
-    for section in (SEC_NAV, SEC_PLAYER, SEC_OTHER):
+    for section in SECTIONS:
         out += [f"## {section}", "", "| Key | Action |", "|-----|--------|"]
-        out += [f"| `{r.label}` | {r.desc} |" for r in KEYMAP if r.help and r.section == section]
+        out += [f"| `{r.label}` | {r.desc} |" for r in KEYMAP if r.desc and r.section == section]
         out.append("")
     return "\n".join(out)
 
@@ -241,6 +419,8 @@ OVERLAYS = [
     Overlay("delete",   lambda t: t.del_file_step > 0, "_close_delete",   "_key_delete",   "_draw_delete_file_overlay"),
     Overlay("unsub",    lambda t: t.unsub_confirm,     "_close_unsub",    "_key_unsub",    "_draw_unsub_confirm_overlay"),
     Overlay("sleep",    lambda t: t.show_sleep_menu,   "_close_sleep",    "_key_sleep",    "_draw_sleep_menu_overlay"),
+    Overlay("queue",    lambda t: t.queue_confirm,     "_close_queue_confirm", "_key_queue_confirm", "_draw_queue_confirm_overlay"),
+    Overlay("chapters", lambda t: t.show_chapters,     "_close_chapters", "_key_chapters", "_draw_chapter_overlay"),
     Overlay("keys",     lambda t: t.show_keys,         "_close_keys",     "_key_keys",     "_draw_keymap_overlay"),
     Overlay("themes",   lambda t: t.show_themes,       "_close_themes",   "_key_themes",   "_draw_theme_overlay"),
     Overlay("search",   lambda t: t.searching,         "_close_search",   "_handle_search_key", "_draw_search_overlay", text=True),
@@ -292,43 +472,129 @@ def save_config(email, token, uuid):
 
 
 def load_prefs():
-    """Return saved UI preferences: theme name, speed index, skip silence level."""
+    """Return saved UI preferences."""
     cfg = _read_config()
     def _int(key, default, lo, hi):
         try:
             return max(lo, min(hi, cfg.getint("ui", key, fallback=default)))
         except Exception:
             return default
+    try:
+        speed = cfg.getfloat("ui", "speed")
+    except Exception:
+        speed = _OLD_SPEEDS[_int("speed_idx", 2, 0, len(_OLD_SPEEDS) - 1)]
     return {
         "theme":        cfg.get("ui", "theme", fallback=""),
-        "speed_idx":    _int("speed_idx", 2, 0, len(SPEEDS) - 1),
+        "speed_idx":    speed_index(speed),
         "skip_silence": _int("skip_silence", 0, 0, 3),
+        "volume":       _int("volume", 100, 0, VOLUME_MAX),
+        "boost":        _int("boost", 0, 0, 1),
+        "autoplay":     _int("autoplay", 1, 0, 1),
     }
 
 
-def save_prefs(theme, speed_idx, skip_silence):
+def save_prefs(theme, speed_idx, skip_silence, volume=100, boost=0, autoplay=1):
     try:
         cfg = _read_config()
         if not cfg.has_section("auth"):
             return  # logged out while running: do not recreate the file
         cfg["ui"] = {
             "theme":        theme,
-            "speed_idx":    str(speed_idx),
+            "speed":        str(SPEEDS[speed_idx]),
             "skip_silence": str(skip_silence),
+            "volume":       str(int(volume)),
+            "boost":        str(int(boost)),
+            "autoplay":     str(int(autoplay)),
         }
         _write_config(cfg)
     except Exception:
         pass
 
 
-def resume_start(saved, status=0):
+def speed_key(pod, ep):
+    """What a remembered speed belongs to: a podcast, or one uploaded file."""
+    if (pod or {}).get("uuid") == "__files__":
+        return (ep or {}).get("uuid", "")
+    return (pod or {}).get("uuid", "")
+
+
+def load_speed(key, default_idx):
+    """Speed index remembered on this computer for a podcast or a file."""
+    try:
+        speed = _read_config().getfloat("rates", key or "", fallback=None)
+    except Exception:
+        speed = None
+    return default_idx if speed is None else speed_index(speed)
+
+
+def save_speed(key, speed_idx):
+    try:
+        cfg = _read_config()
+        if not key or not cfg.has_section("auth"):
+            return
+        if not cfg.has_section("rates"):
+            cfg.add_section("rates")
+        cfg.set("rates", key, str(SPEEDS[speed_idx]))
+        _write_config(cfg)
+    except Exception:
+        pass
+
+
+def _millis(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def resume_rewind(seconds_away):
+    """How far to back up when coming back: longer away, further back."""
+    for limit, rewind in ((86400, 30), (3600, 20), (300, 10)):
+        if seconds_away >= limit:
+            return rewind
+    return 0
+
+
+_EXT_RE = re.compile(r"\.[A-Za-z0-9]{2,4}$")
+
+
+def series_key(title):
+    """(series, number) from a title like "Book 02 - Author - Name" or
+    "Name Part 2", or None when it is not numbered."""
+    stem  = _EXT_RE.sub("", (title or "").strip())
+    parts = [x.strip() for x in stem.split(" - ")]
+    first = re.match(r"^(.*?)(\d+)$", parts[0])
+    if first and len(parts) > 1:
+        author = parts[1] if len(parts) > 2 else ""
+        return (first.group(1).strip().casefold(), author.casefold()), int(first.group(2))
+    last = re.match(r"^(.*?\D)(\d+)$", stem)
+    if last:
+        return (last.group(1).strip().casefold(), ""), int(last.group(2))
+    return None
+
+
+def next_in_series(files, uuid):
+    """The next unplayed file of the same series, or None."""
+    here = next((f for f in files if f.get("uuid") == uuid), None)
+    this = series_key(here.get("title")) if here else None
+    if not this:
+        return None
+    later = []
+    for f in files:
+        other = series_key(f.get("title"))
+        if other and other[0] == this[0] and other[1] > this[1] and not is_played(f):
+            later.append((other[1], f.get("title", ""), f))
+    return min(later, key=lambda x: x[:2])[2] if later else None
+
+
+def resume_start(saved, status=0, away=0):
     """Where to start playback given a saved position, in seconds."""
     # The feed duration is not used to decide "already finished" here: feeds
     # often understate it (inserted ads), which would restart a long episode.
     saved = int(saved or 0)
     if status == 3 or saved < RESUME_MIN:
         return 0
-    return saved - RESUME_REWIND
+    return max(0, saved - max(RESUME_REWIND, resume_rewind(away)))
 
 
 def is_played(item):
@@ -336,7 +602,7 @@ def is_played(item):
     dur  = int(item.get("duration", 0) or 0)
     pos  = int(item.get("playedUpTo", 0) or 0)
     stat = int(item.get("playingStatus", 0) or 0)
-    return stat == 3 or bool(dur and pos >= dur - 30)
+    return stat == 3 or bool(dur and pos > 0 and pos >= dur - 30)
 
 
 def is_finished(pos, duration):
@@ -370,6 +636,8 @@ BUILTIN_THEMES = [
     ("osaka-jade",        "accent=#509475\nbright_fg=#F7E8B2\nfg=#C1C497\ngreen=#549e6a\nyellow=#459451\nred=#FF5345"),
     ("ristretto",         "accent=#f38d70\nbright_fg=#e6d9db\nfg=#948a8b\ngreen=#adda78\nyellow=#f9cc6c\nred=#fd6883"),
     ("rose-pine",         "accent=#56949f\nbright_fg=#575279\nfg=#908caa\ngreen=#286983\nyellow=#ea9d34\nred=#b4637a"),
+    # Named colors are the terminal's own, so this one follows its palette
+    ("terminal",          "accent=blue\nbright_fg=default\nfg=default\ngreen=green\nyellow=yellow\nred=red"),
     ("tokyo-night",       "accent=#7aa2f7\nbright_fg=#cfc9c2\nfg=#737aa2\ngreen=#9ece6a\nyellow=#e0af68\nred=#f7768e"),
     ("vantablack",        "accent=#8d8d8d\nbright_fg=#ffffff\nfg=#8d8d8d\ngreen=#b6b6b6\nyellow=#cecece\nred=#a4a4a4"),
 ]
@@ -388,6 +656,16 @@ def _parse_theme_toml(name, text):
         if key in t:
             t[key] = val
     return t
+
+
+# Color names a theme can use instead of hex: the terminal's own palette
+NAMED_COLORS = {
+    "default": -1,
+    "black":   curses.COLOR_BLACK,   "red":     curses.COLOR_RED,
+    "green":   curses.COLOR_GREEN,   "yellow":  curses.COLOR_YELLOW,
+    "blue":    curses.COLOR_BLUE,    "magenta": curses.COLOR_MAGENTA,
+    "cyan":    curses.COLOR_CYAN,    "white":   curses.COLOR_WHITE,
+}
 
 
 def _hex_to_curses_color(hex_color, color_id):
@@ -502,6 +780,10 @@ def fmt_dur(secs):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def fmt_size(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+
+
 def fmt_date(iso):
     return iso[:10] if iso else ""
 
@@ -549,13 +831,46 @@ class SafeScreen:
         return tuple(clean_text(a) if isinstance(a, str) else a for a in args)
 
     def addstr(self, *args):
-        return self._win.addstr(*self._clean_args(args))
+        """Text is cut at the right edge, so it never wraps onto the next
+        line, and anything off screen is skipped instead of raising."""
+        args = list(self._clean_args(args))
+        try:
+            if len(args) >= 3 and isinstance(args[0], int) and isinstance(args[1], int):
+                y, x = args[0], args[1]
+                h, w = self._win.getmaxyx()
+                if not (0 <= y < h and 0 <= x < w):
+                    return None
+                args[2] = clip(args[2], w - x)
+            return self._win.addstr(*args)
+        except curses.error:
+            return None          # the bottom-right cell always raises
 
     def addnstr(self, *args):
         return self._win.addnstr(*self._clean_args(args))
 
     def insstr(self, *args):
         return self._win.insstr(*self._clean_args(args))
+
+
+def clip(text, n):
+    """Text cut to n terminal columns, with nothing added."""
+    if text_width(text) <= n:
+        return text
+    used = 0
+    for i, ch in enumerate(text):
+        used += text_width(ch) if ch != "\ufe0f" else 0
+        if used > n:
+            return text[:i]
+    return text
+
+
+def fit_columns(right, room, drop_first=False):
+    """Right-hand columns (separated by two spaces) that fit in room,
+    leaving out whole columns from the end, or from the start."""
+    parts = right.split("  ")
+    while parts and text_width("  ".join(parts)) > room:
+        parts.pop(0 if drop_first else -1)
+    return "  ".join(parts)
 
 
 def _char_width(ch):
@@ -605,6 +920,22 @@ def pad(text, n):
     """Text padded with spaces to fill n terminal columns."""
     return text + " " * max(0, n - text_width(text))
 
+
+def parse_chapters(entries):
+    """Chapters as mpv takes them, from a Podcasting 2.0 list. Entries with
+    toc=false are not part of the table of contents and are left out."""
+    out = []
+    for c in entries if isinstance(entries, list) else []:
+        if not isinstance(c, dict) or c.get("toc") is False:
+            continue
+        start = c.get("startTime")
+        if isinstance(start, bool) or not isinstance(start, (int, float)) or not 0 <= start < 1e7:
+            continue
+        out.append({"title": clean_text(c.get("title") or "")[:200], "time": float(start)})
+    return sorted(out, key=lambda c: c["time"])
+
+
+CHAPTERS_MAX_BYTES = 1_000_000
 
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -755,6 +1086,7 @@ class API:
                 pub    = item.findtext("pubDate", "")
                 url_el = item.find("enclosure")
                 url    = url_el.get("url", "") if url_el is not None else ""
+                ch_el  = next((el for el in item if el.tag.endswith("}chapters") and el.get("url")), None)
 
                 # Duration from itunes:duration tag
                 dur_str  = item.findtext("itunes:duration", "", ns).strip()
@@ -772,10 +1104,14 @@ class API:
                         pass
 
                 # Pub date to ISO
-                pub_iso = ""
+                pub_iso = sort_key = ""
                 if pub:
                     try:
-                        pub_iso = parsedate_to_datetime(pub).strftime("%Y-%m-%d")
+                        when    = parsedate_to_datetime(pub)
+                        pub_iso = when.strftime("%Y-%m-%d")
+                        if when.tzinfo:
+                            when = when.astimezone(timezone.utc)
+                        sort_key = when.strftime("%Y-%m-%dT%H:%M:%SZ")
                     except Exception:
                         pub_iso = pub[:10]
 
@@ -787,6 +1123,8 @@ class API:
                 desc = html_to_text(desc_raw)
 
                 ep = {
+                    "sortKey":       sort_key,
+                    "chaptersUrl":   ch_el.get("url") if ch_el is not None else "",
                     "title":         title,
                     "uuid":          guid,
                     "url":           url,
@@ -801,6 +1139,16 @@ class API:
             return episodes
         except Exception:
             return []
+
+    @staticmethod
+    def sort_newest(episodes):
+        """Newest first, whatever order the feed lists them in. Episodes
+        without a readable date go last, in feed order."""
+        def _key(ep):
+            when = ep.get("published") or ep.get("sortKey") or ep.get("publishedAt") or ""
+            return when if re.match(r"\d{4}-\d{2}-\d{2}", when) else ""
+        episodes.sort(key=_key, reverse=True)
+        return episodes
 
     def podcast_cache_episodes(self, podcast_uuid):
         """Episode list from the public Pocket Casts cache, with real UUIDs."""
@@ -886,6 +1234,7 @@ class API:
             else:
                 return []
 
+        self.sort_newest(episodes)
         self.merge_states(podcast_uuid, episodes)
         return episodes
 
@@ -895,6 +1244,7 @@ class API:
         def _apply(ep, src):
             ep["playedUpTo"]    = src.get("playedUpTo", 0) or 0
             ep["playingStatus"] = src.get("playingStatus", 0) or 0
+            ep["starred"]       = bool(src.get("starred"))
 
         try:
             states = self.user_episode_states(podcast_uuid)
@@ -927,6 +1277,42 @@ class API:
         except Exception:
             pass
 
+    # ── Chapters ──
+
+    def _fetch_chapters_file(self, url):
+        """A Podcasting 2.0 chapters file. The address comes from a feed."""
+        if not str(url).lower().startswith(("http://", "https://")):
+            return []
+        body = b""
+        with self._ext.stream("GET", url) as r:
+            r.raise_for_status()
+            for chunk in r.iter_bytes():
+                body += chunk
+                if len(body) > CHAPTERS_MAX_BYTES:
+                    return []
+        data = json.loads(body)
+        return parse_chapters(data.get("chapters") if isinstance(data, dict) else None)
+
+    def episode_chapters(self, podcast_uuid, episode):
+        """Chapters published apart from the audio, [] when there are none.
+
+        A feed listing already has the file's address. Anything else (Up Next,
+        In Progress) asks the show notes the Pocket Casts apps read."""
+        try:
+            url = episode.get("chaptersUrl")
+            if not url and _UUID_RE.fullmatch(podcast_uuid or ""):
+                r = self._ext.get(f"{CACHE_URL}/mobile/show_notes/full/{podcast_uuid}")
+                r.raise_for_status()
+                entry = next((e for e in (r.json().get("podcast") or {}).get("episodes") or []
+                              if e.get("uuid") == episode.get("uuid")), {})
+                inline = parse_chapters(entry.get("chapters"))
+                if inline:
+                    return inline
+                url = entry.get("chapters_url")
+            return self._fetch_chapters_file(url) if url else []
+        except Exception:
+            return []
+
     # ── Queue endpoints ──
 
     def in_progress(self):
@@ -937,6 +1323,27 @@ class API:
 
     def starred(self):
         return self._post("/user/starred").get("episodes", [])
+
+    def history(self):
+        """Listening history, most recent first."""
+        return self._post("/user/history").get("episodes", [])
+
+    def set_star(self, podcast_uuid, episode_uuid, star, status):
+        """Star or unstar an episode.
+
+        /sync/update_episode refuses a star without a status or a position,
+        so the episode's current status goes with it: sending 1 would mark a
+        played or started episode as unplayed."""
+        if not (_UUID_RE.fullmatch(podcast_uuid or "") and _UUID_RE.fullmatch(episode_uuid or "")):
+            return "Pocket Casts does not list this episode"
+        try:
+            self._post("/sync/update_episode", {
+                "uuid": episode_uuid, "podcast": podcast_uuid,
+                "star": 1 if star else 0, "status": int(status) if status in (1, 2, 3) else 1,
+            })
+        except Exception as e:
+            return self._err(e)
+        return None
 
     # ── Up Next ──
 
@@ -973,8 +1380,43 @@ class API:
         except httpx.HTTPStatusError:
             # The play-status variant fails if the queue holds a broken entry
             data = self._post("/up_next/list", {"version": 2})
-        eps = data.get("episodes") or []
-        return [e for e in eps if isinstance(e, dict) and e.get("uuid")]
+        eps = [e for e in data.get("episodes") or [] if isinstance(e, dict) and e.get("uuid")]
+        # The listening state comes in its own list, not on the episodes
+        states = {s.get("uuid"): s for s in data.get("episodeSync") or [] if isinstance(s, dict)}
+        for ep in eps:
+            state = states.get(ep["uuid"]) or {}
+            for key in ("playedUpTo", "playingStatus", "duration"):
+                if state.get(key) and not ep.get(key):
+                    ep[key] = state[key]
+        return eps
+
+    def up_next_replace(self, arrange):
+        """Rewrite Up Next in one call, as the apps do.
+
+        arrange gets the queue as the server holds it right now and returns it
+        in the wanted order. Working from a fresh read means an item added on
+        the phone a moment ago is not lost. Returns None or an error."""
+        try:
+            data    = self._post("/up_next/list", {"version": 2})
+            current = data.get("episodes") or []
+            if not all(isinstance(e, dict) and e.get("uuid") for e in current):
+                return "the queue could not be read completely"
+            wanted = arrange(list(current))
+            if [e["uuid"] for e in wanted] == [e["uuid"] for e in current]:
+                return None
+            now = int(time.time() * 1000)
+            keys = ("uuid", "title", "url", "podcast", "published")
+            self._post("/up_next/sync", {
+                "deviceTime": now, "version": "2",
+                "upNext": {
+                    "serverModified": int(data.get("serverModified") or 0),
+                    "changes": [{"action": 5, "modified": now,
+                                 "episodes": [{k: e.get(k) for k in keys} for e in wanted]}],
+                },
+            })
+        except Exception as e:
+            return self._err(e)
+        return None
 
     def up_next_add(self, where, payload):
         """where: "now" (make current), "next" or "last". Returns None or an error."""
@@ -1040,6 +1482,57 @@ class API:
 
     def files(self):
         return self._get("/files?include_bookmarks=true").get("files", [])
+
+    def file_info(self, file_uuid):
+        return self._get(f"/files/{file_uuid}")
+
+    def files_usage(self):
+        """(bytes used, bytes available) of the cloud storage."""
+        data = self._get("/files/usage")
+        return int(data.get("usedSize") or 0), int(data.get("totalSize") or 0)
+
+    @staticmethod
+    def up_next_file(file):
+        """An uploaded file as an Up Next entry, the way the server holds it:
+        under a fixed podcast id and with no address. None if incomplete."""
+        uuid, title, published = file.get("uuid"), file.get("title"), file.get("published")
+        if not (_UUID_RE.fullmatch(uuid or "") and title and published):
+            return None
+        return {"uuid": uuid, "title": title, "url": "",
+                "podcast": FILE_PODCAST_UUID, "published": published}
+
+    def upload_file(self, path, title, content_type, duration, progress=None):
+        """Upload one file to the cloud the way the apps do: ask for an
+        address, send the bytes there, then wait until Pocket Casts has it."""
+        file_uuid = str(uuidlib.uuid4())
+        size      = os.path.getsize(path)
+        url = self._post("/files/upload/request", {
+            "uuid": file_uuid, "title": title, "colour": 0,
+            "contentType": content_type, "duration": int(duration),
+        }).get("url")
+        if not url:
+            raise RuntimeError("Pocket Casts gave no upload address")
+
+        def _chunks():
+            sent = 0
+            with open(path, "rb") as f:
+                while chunk := f.read(256 * 1024):
+                    yield chunk
+                    sent += len(chunk)
+                    if progress:
+                        progress(sent, size)
+
+        # A client of its own: the storage address must not get our token
+        with httpx.Client(timeout=httpx.Timeout(30, write=300, read=300)) as client:
+            client.put(url, content=_chunks(), headers={
+                "Content-Type": content_type, "Content-Length": str(size),
+            }).raise_for_status()
+
+        for _ in range(30):
+            if self._get(f"/files/upload/status/{file_uuid}").get("success"):
+                return file_uuid
+            time.sleep(2)
+        raise RuntimeError("sent, but Pocket Casts has not confirmed it yet")
 
     def file_stream_url(self, file_uuid):
         return self._get(f"/files/play/{file_uuid}").get("url")
@@ -1125,6 +1618,19 @@ class API:
         return None
 
 
+    def mark_unplayed(self, podcast_uuid, episode_uuid):
+        try:
+            self._post("/sync/update_episode", {
+                "uuid":     episode_uuid,
+                "podcast":  podcast_uuid,
+                "position": 0,
+                "status":   1,
+            })
+        except Exception as e:
+            return self._err(e)
+        return None
+
+
 # ─────────────────────────────────────────────
 # MPV IPC
 # ─────────────────────────────────────────────
@@ -1152,6 +1658,7 @@ class MPV:
         self.paused   = False
         self.chapter  = 0
         self.chapters = []
+        self.end_reason = None   # why mpv said playback ended: "eof", "stop", ...
         self._tick    = 0
 
     @staticmethod
@@ -1166,7 +1673,8 @@ class MPV:
         except OSError:
             pass
 
-    def launch(self, url, speed=1.0, start_pos=0, skip_silence=0, title=""):
+    def launch(self, url, speed=1.0, start_pos=0, skip_silence=0, title="",
+               volume=100, mute=False, boost=False):
         """Start mpv and connect to it. Safe to call from a worker thread: a
         quit() or a newer launch() makes this one clean up and return False."""
         with self._lock:
@@ -1190,13 +1698,17 @@ class MPV:
             f"--input-ipc-server={path}",
             "--really-quiet",
             f"--speed={speed}",
+            f"--volume-max={VOLUME_MAX}",
+            f"--volume={int(volume)}",
         ]
+        if mute:
+            cmd += ["--mute=yes"]
         if start_pos and int(start_pos) > 0:
             cmd += [f"--start={int(start_pos)}"]
         if title:
             cmd += [f"--force-media-title={title}"]
 
-        af = SILENCE_FILTERS.get(skip_silence)
+        af = audio_filters(skip_silence, boost)
         if af:
             cmd += [f"--af={af}"]
 
@@ -1268,6 +1780,7 @@ class MPV:
                             resp = json.loads(line)
                         except ValueError:
                             continue
+                        self._note_event(resp)
                         if resp.get("request_id") == rid:
                             if resp.get("error", "success") != "success":
                                 return None
@@ -1290,6 +1803,28 @@ class MPV:
                 if self.sock is sock:
                     self.sock = None
                 return None
+
+    def _note_event(self, msg):
+        if isinstance(msg, dict) and msg.get("event") == "end-file":
+            self.end_reason = msg.get("reason")
+
+    def _drain_events(self, sock):
+        """Read what mpv wrote before exiting, for the reason it gave."""
+        with self._lock:
+            try:
+                sock.settimeout(0.2)
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    self._buf += chunk
+            except OSError:
+                pass
+            for line in self._buf.split(b"\n"):
+                try:
+                    self._note_event(json.loads(line))
+                except ValueError:
+                    pass
 
     def poll(self):
         """Refresh the cached playback state. Called once per UI tick."""
@@ -1326,6 +1861,10 @@ class MPV:
         self._cmd(["add", "chapter", -1]); self._tick = 0
     def seek(self, secs):
         self._cmd(["seek", secs, "relative"])
+    def seek_to(self, position):
+        self._cmd(["seek", position, "absolute"])
+    def set_chapter(self, index):
+        self._cmd(["set_property", "chapter", index]); self._tick = 0
     def set_speed(self, s):
         self._cmd(["set_property", "speed", s])
 
@@ -1340,9 +1879,29 @@ class MPV:
         self._cmd(["set_property", "pause", True])
         self.paused = True
 
-    def set_skip_silence(self, level):
-        """Apply a skip silence level to the running mpv right away."""
-        self._cmd(["af", "set", SILENCE_FILTERS.get(level) or ""])
+    def set_filters(self, skip_silence, boost):
+        """Apply skip silence and voice boost to the running mpv right away."""
+        self._cmd(["af", "set", audio_filters(skip_silence, boost)])
+
+    def add_chapters(self, chapters, gen, wait=20):
+        """Give the loaded file these chapters unless it has its own.
+        gen is the launch they belong to. Call from a worker thread."""
+        deadline = time.time() + wait
+        while gen == self._gen and time.time() < deadline:
+            # mpv replaces the chapter list when the file loads, so wait for it
+            if self._cmd(["get_property", "duration"]) is not None:
+                with self._lock:
+                    if gen == self._gen and self._cmd(["get_property", "chapter-list"]) == []:
+                        self._cmd(["set_property", "chapter-list", chapters])
+                        self._tick = 0
+                return
+            time.sleep(0.2)
+
+    def set_volume(self, volume):
+        self._cmd(["set_property", "volume", volume])
+
+    def set_mute(self, mute):
+        self._cmd(["set_property", "mute", bool(mute)])
 
     def _teardown(self, proc, sock, path):
         if sock:
@@ -1384,6 +1943,8 @@ class MPV:
         with self._lock:
             proc, sock, path = self.proc, self.sock, self.path
         code = proc.poll() if proc else None
+        if sock:
+            self._drain_events(sock)
         self._teardown(proc, sock, path)
         return code
 
@@ -1645,7 +2206,7 @@ class PocketTUI:
     # View identifiers
     VIEW_PODCASTS = "podcasts"
     VIEW_EPISODES = "episodes"
-    VIEW_QUEUE    = "queue"      # in_progress | new | starred | up_next
+    VIEW_QUEUE    = "queue"      # in_progress | new | starred | up_next | history
     VIEW_FILES    = "files"
     VIEW_DISCOVER = "discover"
 
@@ -1670,7 +2231,7 @@ class PocketTUI:
         self.episodes   = []
         self.queue_items = []
         self.files_items = []
-        self.queue_mode  = "in_progress"   # in_progress | new | starred | up_next
+        self.queue_mode  = "in_progress"   # in_progress | new | starred | up_next | history
         self.current_pod = None
 
         # List cursors and scroll offsets per view
@@ -1688,8 +2249,14 @@ class PocketTUI:
         prefs = load_prefs()
         self.playing_pod  = None
         self.playing_ep   = None
-        self.speed_idx    = prefs["speed_idx"]      # index into SPEEDS; default 1.0x
+        self.speed_idx    = prefs["speed_idx"]      # index into SPEEDS, of what is playing
+        self.default_speed_idx = prefs["speed_idx"] # for podcasts without their own
         self.skip_silence = prefs["skip_silence"]   # 0=off 1=normal 2=medium 3=aggressive
+        self.volume       = prefs["volume"]
+        self.muted        = False
+        self.boost        = bool(prefs["boost"])
+        self.autoplay     = bool(prefs["autoplay"])
+        self._next_up     = None     # (play generation, item) to continue with
         self.last_sync    = 0
         self.loading_stream = False  # True while a stream URL is fetched / mpv starts
         self._play_gen      = 0      # bumped per play request; stale workers give up
@@ -1698,6 +2265,16 @@ class PocketTUI:
         self.sleep_timer_end  = 0    # epoch when timer fires, 0=inactive
         self.show_sleep_menu  = False
         self.sleep_cursor     = 0
+        self.sleep_chapter    = False  # pause when the current chapter ends
+        self._sleep_target    = None   # position of that end
+        self._sleep_pos       = 0.0
+        self._paused_at       = None   # when playback was last paused
+        self._synced          = None   # (uuid, position) last sent
+        self.queue_confirm    = ""     # "shuffle" or "clear" waiting for a yes
+        self._queue_lock      = threading.Lock()
+        self._want_order      = None
+        self.show_chapters    = False
+        self.chapter_cursor   = 0
 
         # ── Overlays ──
         self.show_desc   = False
@@ -1763,6 +2340,8 @@ class PocketTUI:
         tc = self._truecolor
 
         def color(hex_val, slot):
+            if hex_val.lower() in NAMED_COLORS:
+                return NAMED_COLORS[hex_val.lower()]
             if tc and hex_val:
                 cid = self._tc_ids[slot]
                 if _hex_to_curses_color(hex_val, cid):
@@ -1779,11 +2358,13 @@ class PocketTUI:
         error  = color(t["red"],       5)
         sub    = color(t["fg"],        6)
         sel_bg = color(t["fg"],        7)
+        # "default" text means the theme follows the terminal, light or dark
+        normal = -1 if t["fg"] == "default" else curses.COLOR_WHITE
 
         curses.init_pair(1, accent,             -1)        # accent / title
         curses.init_pair(2, active,             -1)        # active / playing
         curses.init_pair(3, info,               -1)        # secondary / muted
-        curses.init_pair(4, curses.COLOR_WHITE, -1)        # normal text
+        curses.init_pair(4, normal,             -1)        # normal text
         curses.init_pair(5, sel_fg,             sel_bg)    # selection highlight
         curses.init_pair(6, accent,             -1)        # header bar
         curses.init_pair(7, error,              -1)        # error / danger
@@ -1840,6 +2421,33 @@ class PocketTUI:
                     self.status(f"Error loading episodes: {e}", error=True)
         threading.Thread(target=_load, daemon=True).start()
 
+    def _up_next_items(self):
+        """Up Next in order, ready to list and to play."""
+        items  = self.api.up_next_list()
+        titles = {p.get("uuid"): p.get("title", "") for p in self.podcasts}
+        # Up Next mixes episodes and uploaded files. A file must be
+        # played through the Files API, so tell them apart here.
+        try:
+            files = {f.get("uuid"): f for f in self.api.files()}
+        except Exception:
+            files = {f.get("uuid"): f for f in self.files_items}
+        for ep in items:
+            ep.setdefault("podcastUuid", ep.get("podcast", ""))
+            if ep.get("uuid") in files or ep.get("podcast") == FILE_PODCAST_UUID:
+                ep["file"]         = files.get(ep.get("uuid")) or {
+                    "uuid": ep.get("uuid"), "title": ep.get("title", "")}
+                ep["podcastTitle"] = "Files"
+                for k in ("playedUpTo", "playingStatus"):
+                    if k in ep["file"]:
+                        ep.setdefault(k, ep["file"][k])
+                # The Up Next entry can carry a wrong length for
+                # a file; the Files list has the real one
+                if int(ep["file"].get("duration") or 0) > 0:
+                    ep["duration"] = ep["file"]["duration"]
+            else:
+                ep.setdefault("podcastTitle", titles.get(ep.get("podcast"), ""))
+        return items
+
     def load_queue(self, keep_cursor=False):
         self.status("Loading...")
         mode = self.queue_mode
@@ -1850,31 +2458,17 @@ class PocketTUI:
                 elif mode == "new":
                     items = self.api.new_releases()
                 elif mode == "up_next":
-                    items  = self.api.up_next_list()
+                    items = self._up_next_items()
+                elif mode == "history":
+                    items  = self.api.history()
                     titles = {p.get("uuid"): p.get("title", "") for p in self.podcasts}
-                    # Up Next mixes episodes and uploaded files. A file must be
-                    # played through the Files API, so tell them apart here.
-                    try:
-                        files = {f.get("uuid"): f for f in self.api.files()}
-                    except Exception:
-                        files = {f.get("uuid"): f for f in self.files_items}
                     for ep in items:
                         ep.setdefault("podcastUuid", ep.get("podcast", ""))
-                        if ep.get("uuid") in files or ep.get("podcast") == FILE_PODCAST_UUID:
-                            ep["file"]         = files.get(ep.get("uuid")) or {
-                                "uuid": ep.get("uuid"), "title": ep.get("title", "")}
-                            ep["podcastTitle"] = "Files"
-                            for k in ("playedUpTo", "playingStatus"):
-                                if k in ep["file"]:
-                                    ep.setdefault(k, ep["file"][k])
-                            # The Up Next entry can carry a wrong length for
-                            # a file; the Files list has the real one
-                            if int(ep["file"].get("duration") or 0) > 0:
-                                ep["duration"] = ep["file"]["duration"]
-                        else:
-                            ep.setdefault("podcastTitle", titles.get(ep.get("podcast"), ""))
+                        ep.setdefault("podcastTitle", titles.get(ep.get("podcast"), ""))
                 else:
                     items = self.api.starred()
+                    for ep in items:
+                        ep["starred"] = True
                 if mode != self.queue_mode:
                     return  # the user switched tabs while this was loading
                 self.queue_items = items
@@ -1897,6 +2491,12 @@ class PocketTUI:
                 self.files_items = files
                 self.f_cursor = self.f_offset = 0
                 self.status("")
+                try:
+                    used, total = self.api.files_usage()
+                    if total:
+                        self.status(f"{len(files)} files · {fmt_size(used)} of {fmt_size(total)} used")
+                except Exception:
+                    pass
             except Exception as e:
                 self.status(f"Error: {e}", error=True)
         threading.Thread(target=_load, daemon=True).start()
@@ -1942,6 +2542,8 @@ class PocketTUI:
         """Keep the local copy of the episode in step with what was played, so
         the lists and a later resume do not wait for the next refresh."""
         if self.playing_ep and pos and pos >= 1:
+            if int(pos) != int(self.playing_ep.get("playedUpTo") or 0):
+                self.playing_ep["playedUpToModified"] = str(int(time.time() * 1000))
             self.playing_ep["playedUpTo"] = int(pos)
             if int(self.playing_ep.get("playingStatus") or 0) != 3:
                 self.playing_ep["playingStatus"] = 2
@@ -1958,6 +2560,13 @@ class PocketTUI:
         if status == 2 and (not pos or pos < 1):
             return  # never overwrite real progress with a position of zero
 
+        # Sending a position again would overwrite what another device has
+        # played since (paused here, listening on the phone)
+        mark = (ep.get("uuid"), int(pos or 0))
+        if status == 2 and mark == self._synced:
+            return
+        self._synced = mark
+
         def _sync():
             if pod["uuid"] == "__files__":
                 err = self.api.sync_file(ep["uuid"], pos, status)
@@ -1967,7 +2576,9 @@ class PocketTUI:
                 err = self.api.sync_episode(pod["uuid"], ep["uuid"], pos)
             if not err:
                 self._sync_warned = False
-            elif not self._sync_warned:
+                return
+            self._synced = None          # not delivered: send it again
+            if not self._sync_warned:
                 self._sync_warned = True
                 self.status(f"Sync failed: {err}", error=True)
 
@@ -1982,6 +2593,8 @@ class PocketTUI:
         self._stop_current()
         self.playing_pod    = pod
         self.playing_ep     = ep
+        self.speed_idx      = load_speed(speed_key(pod, ep), self.default_speed_idx)
+        self._synced = self._paused_at = self._sleep_target = None
         self._sync_warned   = False
         self.loading_stream = True
         self.last_sync      = time.time()   # first periodic sync is 30s from now
@@ -2001,12 +2614,15 @@ class PocketTUI:
                 self.status(missing_msg, error=True)
                 return
 
+            saved_at = _millis(ep.get("playedUpToModified"))
             start = resume_start(
                 ep.get("playedUpTo") or ep.get("played_up_to"),
                 int(ep.get("playingStatus") or 0),
+                time.time() - saved_at / 1000 if saved_at else 0,
             )
             ok = self.mpv.launch(url, speed=SPEEDS[self.speed_idx], start_pos=start,
-                                 skip_silence=self.skip_silence, title=title)
+                                 skip_silence=self.skip_silence, title=title,
+                                 volume=self.volume, mute=self.muted, boost=self.boost)
             if gen != self._play_gen:
                 return
             self.loading_stream = False
@@ -2015,6 +2631,9 @@ class PocketTUI:
                 return
 
             self.last_sync = time.time()
+            if pod.get("uuid") != "__files__":
+                threading.Thread(target=self._load_chapters, daemon=True,
+                                 args=(pod.get("uuid"), ep, self.mpv._gen)).start()
             if ep.get("unresolved"):
                 self.status("Playing. Pocket Casts does not list this episode: progress will not sync")
             else:
@@ -2023,10 +2642,22 @@ class PocketTUI:
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _load_chapters(self, podcast_uuid, ep, mpv_gen):
+        chapters = self.api.episode_chapters(podcast_uuid, ep)
+        if chapters:
+            self.mpv.add_chapters(chapters, mpv_gen)
+
     def _announce_playing(self, pod, ep, url, gen):
         """Make the episode the current item of Up Next, which is what other
         devices show as "now playing". Runs in the playback worker thread."""
         if pod.get("uuid") == "__files__":
+            payload = self.api.up_next_file(ep)
+            err = self.api.up_next_add("now", payload) if payload else None
+            if gen == self._play_gen:
+                if err:
+                    self.status(f"Up Next failed: {err}", error=True)
+                elif payload and self._ctx() == "upnext":
+                    self.load_queue(keep_cursor=True)
             return
         payload = self.api.up_next_episode(pod.get("uuid"), ep, url)
         if not payload:
@@ -2058,25 +2689,48 @@ class PocketTUI:
         self._begin_playback(podcast_dict, episode_dict, _url, "Could not get episode URL")
 
     def play_file(self, file_dict):
-        self._begin_playback(
-            {"uuid": "__files__", "title": "Files"}, file_dict,
-            lambda: self.api.file_stream_url(file_dict["uuid"]),
-            "Could not get file URL",
-        )
+        def _url():
+            # The list may be old: the phone can have moved on since
+            self._refresh_file(file_dict)
+            return self.api.file_stream_url(file_dict["uuid"])
+        self._begin_playback({"uuid": "__files__", "title": "Files"}, file_dict,
+                             _url, "Could not get file URL")
 
     def sync_position(self):
         """Periodic sync every 30s while playing."""
         if not self.mpv.is_running() or not self.playing_pod or not self.playing_ep:
             return
         now = time.time()
-        if now - self.last_sync >= 30:
+        if now - self.last_sync >= 30 and not self.mpv.get_paused():
             self.last_sync = now
             pos = self.mpv.get_position()
             self._remember_position(pos)
             self._push_sync(pos)
 
+    def _chapter_end(self, pos):
+        """Where the chapter at pos ends, or None without chapters."""
+        chapters = self.mpv.get_chapter_list()
+        if not chapters:
+            return None
+        later = [c.get("time", 0) for c in chapters if c.get("time", 0) > pos + 0.5]
+        return min(later) if later else (self.mpv.get_duration() or None)
+
+    def _check_chapter_sleep(self):
+        if not self.sleep_chapter or not self.mpv.is_running() or self.mpv.get_paused():
+            return
+        pos, speed = self.mpv.get_position(), SPEEDS[self.speed_idx]
+        # A jump (seek, chapter list) moves the chapter we are waiting on
+        if self._sleep_target is None or not -1 <= pos - self._sleep_pos <= 3 * speed:
+            self._sleep_target = self._chapter_end(pos)
+        self._sleep_pos = pos
+        if self._sleep_target and pos >= self._sleep_target - 0.3 * speed:
+            self.sleep_chapter, self._sleep_target = False, None
+            self.mpv.pause()
+            self.status("Sleep timer: paused at the end of the chapter.")
+
     def check_sleep_timer(self):
         """Pause playback when sleep timer expires."""
+        self._check_chapter_sleep()
         if not self.sleep_timer_end or not self.mpv.is_running():
             return
         if time.time() >= self.sleep_timer_end:
@@ -2099,6 +2753,7 @@ class PocketTUI:
         pos  = self.mpv.get_position()
         dur  = self.mpv.get_duration()
         code = self.mpv.reap()
+        reason = self.mpv.end_reason
         pod, ep = self.playing_pod, self.playing_ep
         if not pod or not ep:
             return
@@ -2107,22 +2762,86 @@ class PocketTUI:
 
         # With skip silence the reported position runs behind the real one,
         # so there the clean exit code alone decides.
-        ended = code == 0 and (is_finished(pos, dur) or self.skip_silence or not dur)
+        # A stop or quit from outside (MPRIS) also exits with 0: mpv's own
+        # end-file reason tells it apart.
+        ended = (code == 0 and reason in (None, "eof")
+                 and (is_finished(pos, dur) or self.skip_silence or not dur))
         title = ep.get("title", "")[:50]
         if ended:
             ep["playingStatus"] = 3
             ep["playedUpTo"]    = int(dur or pos)
             self._push_sync(dur or pos, status=3)
-            if pod.get("uuid") != "__files__" and not ep.get("unresolved"):
-                uuid = ep.get("uuid", "")
-                threading.Thread(target=lambda: self.api.up_next_remove([uuid]), daemon=True).start()
             self.status(f"Finished: {title}")
+            if not ep.get("unresolved"):
+                self._after_finish(pod.get("uuid") == "__files__", ep.get("uuid", ""))
             self.playing_ep  = None
             self.playing_pod = None
         else:
             self._remember_position(pos)
             self._push_sync(pos)
-            self.status(f"Playback stopped (mpv exit code {code}). Press space to resume.", error=True)
+            if code == 0:
+                self.status("Stopped. Press space to resume.")
+            else:
+                self.status(f"Playback stopped (mpv exit code {code}). Press space to resume.", error=True)
+
+    # ─────────────────────────────────────────
+    # Up Next: continue after an episode ends
+    # ─────────────────────────────────────────
+
+    def _pick_next(self, is_file, uuid, items):
+        """What follows an item. A book is followed by the next of its series,
+        or by the next file in Up Next, never by a podcast."""
+        index = next((i for i, it in enumerate(items) if it.get("uuid") == uuid), None)
+        if is_file:
+            try:
+                book = next_in_series(self.api.files(), uuid)
+            except Exception:
+                book = next_in_series(self.files_items, uuid)
+            if book:
+                return index, {"uuid": book.get("uuid"), "title": book.get("title", ""),
+                               "file": book}
+            rest = [] if index is None else [it for it in items[index + 1:] if it.get("file")]
+        else:
+            rest = items if index is None else items[index + 1:]
+        return index, next((it for it in rest if not is_played(it)), None)
+
+    def _after_finish(self, is_file, uuid):
+        """Take the finished item out of Up Next and, with autoplay on, pick
+        what follows it. The main loop starts it (see _continue_up_next)."""
+        gen = self._play_gen
+        # A chapter sleep timer that ran into the end of the file stops here
+        sleeping, self.sleep_chapter = self.sleep_chapter, False
+
+        def _run():
+            try:
+                items = self._up_next_items()
+            except Exception as e:
+                items = []
+                if self.autoplay:
+                    self.status(f"Up Next failed: {self.api._err(e)}", error=True)
+            index, item = self._pick_next(is_file, uuid, items)
+            # Episodes leave the queue even if it could not be read
+            if index is not None or not is_file:
+                self.api.up_next_remove([uuid])
+            if item and self.autoplay and not sleeping:
+                self._next_up = (gen, item)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _continue_up_next(self):
+        if not self._next_up:
+            return
+        (gen, item), self._next_up = self._next_up, None
+        # The user may have started something else in the meantime
+        if gen == self._play_gen and not self.loading_stream and not self.mpv.is_running():
+            self._play_queue_item(item)
+
+    def _play_queue_item(self, item):
+        if item.get("file"):
+            self.play_file(item["file"])   # an uploaded file sitting in Up Next
+            return
+        pod_uuid = item.get("podcastUuid") or item.get("podcast_uuid") or item.get("podcast")
+        self.play({"uuid": pod_uuid, "title": item.get("podcastTitle", "")}, item)
 
     # ─────────────────────────────────────────
     # Subscribe / Unsubscribe actions
@@ -2258,7 +2977,7 @@ class PocketTUI:
                     for ep in eps:
                         ep["unresolved"] = True
 
-                self.episodes  = eps
+                self.episodes  = self.api.sort_newest(eps)
                 self.ep_cursor = self.ep_offset = 0
                 self.view      = self.VIEW_EPISODES
                 self.status(f"Loaded {len(self.episodes)} episodes")
@@ -2282,12 +3001,18 @@ class PocketTUI:
     def draw(self):
         self.scr.erase()
         h, w = self.scr.getmaxyx()
+        if h < 8 or w < 24:
+            for y, line in enumerate(("Terminal too small", "q quits")):
+                self.scr.addstr(y, 0, line)
+            self.scr.refresh()
+            return
+        self._keep_cursor_visible()
 
         self._draw_header(w)
         self._draw_tabs(w)
         self._draw_separator(2, w)
 
-        player_h  = 6 if (self.mpv.is_running() or self.playing_ep) else 0
+        player_h  = player_height(h) if (self.mpv.is_running() or self.playing_ep) else 0
         content_h = h - 3 - player_h - 1
 
         self._draw_content(3, content_h, w)
@@ -2305,6 +3030,13 @@ class PocketTUI:
 
         self.scr.refresh()
 
+    def _keep_cursor_visible(self):
+        """After a resize the selected row may be off screen: scroll to it."""
+        items, cur, off, vis = self._nav_list()
+        c, o = getattr(self, cur), getattr(self, off)
+        o = max(min(o, c, len(items) - vis), c - vis + 1, 0)
+        setattr(self, off, o)
+
     def _now_playing_label(self):
         if not self.playing_ep:
             return ""
@@ -2315,10 +3047,12 @@ class PocketTUI:
     def _draw_header(self, w):
         self.scr.attron(curses.color_pair(6) | curses.A_BOLD)
         self.scr.addstr(0, 0, " " * w)
-        self.scr.addstr(0, 0, f" P O C K E T C L I  v{VERSION}")
+        name = f" P O C K E T C L I  v{VERSION}"
+        self.scr.addstr(0, 0, name if len(name) <= w else f" pocketcli v{VERSION}")
         self.scr.attroff(curses.color_pair(6) | curses.A_BOLD)
-        if self.view == self.VIEW_EPISODES and self.current_pod:
-            bc = trunc(self.current_pod.get("title", ""), 30)
+        room = w - len(f" P O C K E T C L I  v{VERSION}") - 3
+        if self.view == self.VIEW_EPISODES and self.current_pod and room >= 8:
+            bc = trunc(self.current_pod.get("title", ""), min(30, room))
             self.scr.attron(curses.color_pair(6))
             try:
                 self.scr.addstr(0, w - len(bc) - 2, f"{bc} ")
@@ -2368,11 +3102,17 @@ class PocketTUI:
         active_idx = self._current_tab_idx()
         full_w  = 1 + sum(len(f"[{k}] {lbl}") + 2 for k, lbl, _, _ in TABS)
         compact = full_w > w   # narrow terminal: only the active tab keeps its name
+        compact_w = 1 + sum(len(f"[{k}]") + 2 for k, _, _, _ in TABS) + len(TABS[active_idx][1]) + 1
+        tiny, gap = compact_w > w, 2
+        if tiny:
+            gap = 1
         x = 1
         for i, (key, label, _, _) in enumerate(TABS):
             is_active  = i == active_idx
             is_focused = (self.focus_level == self.FOCUS_TABBAR and i == self.tab_cursor)
             tag = f"[{key}] {label}" if (not compact or is_active or is_focused) else f"[{key}]"
+            if tiny and not (is_active or is_focused):
+                tag = key
 
             if is_focused:
                 self.scr.attron(curses.A_REVERSE | curses.A_BOLD)
@@ -2393,7 +3133,7 @@ class PocketTUI:
             else:
                 self.scr.attroff(curses.color_pair(3))
 
-            x += len(tag) + 2
+            x += len(tag) + gap
 
     def _do_delete_file(self):
         """Delete the target file from cloud and remove from local list."""
@@ -2408,6 +3148,7 @@ class PocketTUI:
         def _delete():
             try:
                 self.api.delete_file(uuid)
+                self.api.up_next_remove([uuid])
                 self.files_items = [x for x in self.files_items if x.get("uuid") != uuid]
                 self.f_cursor    = min(self.f_cursor, max(0, len(self.files_items) - 1))
                 self.status(f"Deleted {title}.")
@@ -2437,8 +3178,9 @@ class PocketTUI:
             ow    = max(len(msg) + 8, 52)
             oh    = 5
 
+        ow = min(ow, w)
         ox = (w - ow) // 2
-        oy = (h - oh) // 2
+        oy = max(0, (h - oh) // 2)
 
         self._overlay_box(oy, ox, oh, ow, title="Delete File?", danger=True)
 
@@ -2477,12 +3219,12 @@ class PocketTUI:
     def _draw_content(self, top, height, w):
         if self.view == self.VIEW_PODCASTS:
             self._draw_list(top, height, w, self.podcasts, self.pod_cursor, self.pod_offset,
-                            lambda _, p: (trunc(p.get("title", ""), w - 4), ""))
+                            lambda _, p: (p.get("title", ""), ""))
 
         elif self.view == self.VIEW_EPISODES:
             self._draw_list(top, height, w, self.episodes, self.ep_cursor, self.ep_offset,
                             lambda _, ep: (
-                                self._ep_indicator(ep) + " " + trunc(ep.get("title", ""), w - 28),
+                                self._ep_indicator(ep) + " " + self._star(ep) + ep.get("title", ""),
                                 self._ep_right(ep),
                             ))
 
@@ -2496,7 +3238,7 @@ class PocketTUI:
         elif self.view == self.VIEW_FILES:
             self._draw_list(top, height, w, self.files_items, self.f_cursor, self.f_offset,
                             lambda _, f: (
-                                self._file_indicator(f) + " " + trunc(f.get("title", ""), w - 30),
+                                self._file_indicator(f) + " " + f.get("title", ""),
                                 self._file_right(f),
                             ))
 
@@ -2519,6 +3261,8 @@ class PocketTUI:
             sel = idx == cursor
 
             left, right = fmt(idx, item)
+            right   = fit_columns(right, w - 3 - max(18, w // 2),
+                                  drop_first=self.view == self.VIEW_QUEUE)
             right_w = text_width(right)
             left_w  = w - right_w - 3
             left    = trunc(left, left_w)
@@ -2547,7 +3291,7 @@ class PocketTUI:
                         stat = item.get("playingStatus", 0) or 0
                         pos  = item.get("playedUpTo", 0) or 0
                         dur  = int(item.get("duration", 0) or 0)
-                        if stat == 3 or (dur and int(pos) >= dur - 30):
+                        if is_played(item):
                             col = curses.color_pair(2)
                         elif pos and int(pos) > 5:
                             col = curses.color_pair(3)
@@ -2568,8 +3312,12 @@ class PocketTUI:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _star(ep):
+        return "★ " if ep.get("starred") else ""
+
     def _queue_left(self, idx, ep, w):
-        title = trunc(ep.get("title", ""), w - 32)
+        title = self._star(ep) + ep.get("title", "")
         if self.queue_mode == "up_next":
             return ("▶ " if idx == 0 else f"{idx}. ") + title
         return title
@@ -2592,7 +3340,7 @@ class PocketTUI:
         dur  = int(f.get("duration", 0) or 0)
         pos  = int(f.get("playedUpTo", 0) or 0)
         stat = int(f.get("playingStatus", 0) or 0)
-        if stat == 3 or (dur and pos >= dur - 30): return "●"
+        if is_played(f):                           return "●"
         elif pos > 5:                               return "◐"
         return "○"
 
@@ -2686,9 +3434,10 @@ class PocketTUI:
             already   = pod.get("uuid", "") in self.subscribed_uuids
             indicator = "✓" if already else "+"
             col_ind   = curses.color_pair(2) if already else curses.color_pair(1)
-            title     = trunc(pod.get("title", ""), w - 24)
-            author    = trunc(pod.get("author", ""), 18)
-            line      = f"  {indicator} {pad(title, w - 26)} {author}"
+            author    = trunc(pod.get("author", ""), 18) if w >= 50 else ""
+            room      = w - 26 if author else w - 6
+            title     = trunc(pod.get("title", ""), room)
+            line      = f"  {indicator} {pad(title, room)} {author}"
             try:
                 if sel:
                     self.scr.attron(curses.A_REVERSE | curses.A_BOLD)
@@ -2788,7 +3537,7 @@ class PocketTUI:
             self.scr.attroff(curses.color_pair(3))
         else:
             state = "⏸" if paus else "▶"
-            bar_w  = w - len(times) - len(spd_str) - 5
+            bar_w  = max(0, w - len(times) - len(spd_str) - 5)
             filled = int(bar_w * pos / dur) if dur else 0
             bar    = "━" * filled + "─" * max(0, bar_w - filled)
 
@@ -2797,41 +3546,58 @@ class PocketTUI:
             self.scr.attroff(curses.color_pair(2) | curses.A_BOLD)
             self.scr.attron(curses.color_pair(3))
             try:
-                self.scr.addstr(top + 1, 4 + len(times), f"[{bar}]")
+                if bar_w >= 8:
+                    self.scr.addstr(top + 1, 4 + len(times), f"[{bar}]")
             except Exception:
                 pass
             self.scr.attroff(curses.color_pair(3))
             self.scr.attron(curses.color_pair(2))
             try:
-                self.scr.addstr(top + 1, 4 + len(times) + len(bar) + 2, spd_str)
+                after = 4 + len(times) + (len(bar) + 2 if bar_w >= 8 else 0)
+                self.scr.addstr(top + 1, after, spd_str)
             except Exception:
                 pass
             self.scr.attroff(curses.color_pair(2))
 
-        # Line 3: progress % + skip silence label
+        # Line 3: progress, then as much detail as the width allows
         pct      = int(pos / dur * 100) if dur else 0
-        ss_label = ["", "normal", "medium", "aggressive"][self.skip_silence]
-        ss_str   = f"  skip:{ss_label}" if self.skip_silence else ""
-        pct_str = f"{pct}% completed{ss_str}"
+        sleep    = ""
         if self.sleep_timer_end:
-            remaining = max(0, int(self.sleep_timer_end - time.time()))
-            tm, ts    = divmod(remaining, 60)
-            sleep_str = f"Sleep: {tm}:{ts:02d}"
-            padding   = max(0, w - len(pct_str) - len(sleep_str) - 2)
-            line3     = f" {pct_str}{' ' * padding}{sleep_str}"
-        else:
-            line3 = f" {pct_str}"
+            tm, ts = divmod(max(0, int(self.sleep_timer_end - time.time())), 60)
+            sleep  = f"Sleep {tm}:{ts:02d}"
+        elif self.sleep_chapter:
+            sleep  = "Sleep: end of chapter"
+        parts = [f"{pct}%", sleep]
+        if self.mpv.is_running() and dur:
+            parts.append(f"total -{fmt_dur(max(1, (dur - pos) / spd))}")
+            end = self._chapter_end(pos)
+            if end:
+                parts.append(f"chapter -{fmt_dur(max(1, (end - pos) / spd))}")
+        if self.skip_silence:
+            parts.append("skip:" + ["", "normal", "medium", "aggressive"][self.skip_silence])
+        if self.muted:
+            parts.append("muted")
+        elif self.volume != 100:
+            parts.append(f"vol:{self.volume}%")
+        if self.boost:
+            parts.append("boost")
+        if not self.autoplay:
+            parts.append("autoplay:off")
+        line3 = ""
+        for part in filter(None, parts):
+            if text_width(line3) + text_width(part) + 2 <= w - 1:
+                line3 += f"  {part}" if line3 else f" {part}"
         self.scr.attron(curses.color_pair(3))
-        try:
-            self.scr.addstr(top + 2, 0, trunc(line3, w))
-        except Exception:
-            pass
+        self.scr.addstr(top + 2, 0, line3)
+        # No room for a key bar on a short terminal: still say where the keys are
+        if player_height(self.scr.getmaxyx()[0]) == 4 and text_width(line3) <= w - 10:
+            self.scr.addstr(top + 2, w - 8, "? keys")
         self.scr.attroff(curses.color_pair(3))
 
-        # Line 4: key badges
-        self._draw_badges(top + 3, w, [
-            (row.blabel, row.pbadge) for row in KEYMAP if row.pbadge
-        ])
+        # Line 4: playback keys, when the terminal is tall enough
+        if player_height(self.scr.getmaxyx()[0]) == 6:
+            self._draw_badges(top + 3, w, fit_badges(
+                [(row.blabel, row.pbadge) for row in KEYMAP if row.pbadge], w))
 
     # ── Footer ──
 
@@ -2854,13 +3620,11 @@ class PocketTUI:
                 pass
             return
 
-        if self.mpv.is_running() or self.playing_ep:
+        # On a short terminal this row belongs to the player panel
+        h = self.scr.getmaxyx()[0]
+        if (self.mpv.is_running() or self.playing_ep) and player_height(h) == 4:
             return
-
-        self._draw_badges(y, w, [
-            (row.blabel, row.badge) for row in KEYMAP
-            if row.badge and (row.badge_views is None or self._ctx() in row.badge_views)
-        ])
+        self._draw_badges(y, w, fit_badges(FOOTER.get(self._ctx(), []), w, FOOTER_ALWAYS))
 
     def _draw_badges(self, y, w, badges):
         x = 1
@@ -3010,8 +3774,8 @@ class PocketTUI:
             return
 
         h, w = self.scr.getmaxyx()
-        ow = min(w - 6, 76)
-        oh = min(h - 6, 22)
+        ow = min(w - 6 if w >= 60 else w, 76)
+        oh = min(h - 6 if h >= 22 else h - 2, 22)
         ox = (w - ow) // 2
         oy = (h - oh) // 2
 
@@ -3073,11 +3837,42 @@ class PocketTUI:
             pass
         self.scr.attroff(curses.color_pair(3))
 
+    def _draw_chapter_overlay(self):
+        if not self.show_chapters:
+            return
+        chapters = self.mpv.get_chapter_list()
+        h, w = self.scr.getmaxyx()
+        ow = min(w - 6, 64)
+        oh = min(h - 2, max(1, len(chapters)) + 2)
+        ox = (w - ow) // 2
+        oy = max(1, (h - oh) // 2)
+        self._overlay_box(oy, ox, oh, ow, title="Chapters")
+        rows  = max(1, oh - 2)
+        first = max(0, min(self.chapter_cursor - rows // 2, len(chapters) - rows))
+        now   = self.mpv.get_chapter()
+        ends  = [c.get("time", 0) for c in chapters[1:]] + [self.mpv.get_duration()]
+        for i, (ch, end) in enumerate(zip(chapters, ends)):
+            if not first <= i < first + rows:
+                continue
+            length = fmt_dur(max(0, end - ch.get("time", 0)))
+            name   = trunc(ch.get("title") or f"Chapter {i + 1}", ow - len(length) - 8)
+            line   = f"{'▶' if i == now else ' '} {pad(name, ow - len(length) - 8)}  {length}"
+            attr   = (curses.A_REVERSE | curses.A_BOLD if i == self.chapter_cursor
+                      else curses.color_pair(2 if i == now else 4))
+            try:
+                self.scr.addstr(oy + 1 + i - first, ox + 2, line, attr)
+            except Exception:
+                pass
+        try:
+            self.scr.addstr(oy + oh - 1, ox + 2, "┤ Enter=jump  Esc=close ├", curses.color_pair(3))
+        except Exception:
+            pass
+
     def _draw_theme_overlay(self):
         if not self.show_themes:
             return
         h, w = self.scr.getmaxyx()
-        ow = min(w - 6, 40)
+        ow = min(w if w < 46 else w - 6, 40)
         oh = min(h - 2, len(self.THEMES) + 4)
         ox = (w - ow) // 2
         oy = max(1, (h - oh) // 2)
@@ -3094,12 +3889,12 @@ class PocketTUI:
             try:
                 if sel:
                     self.scr.attron(curses.A_REVERSE | curses.A_BOLD)
-                    self.scr.addstr(oy + 1 + i, ox + 2, f"  {bullet} {theme['name']:<24}")
+                    self.scr.addstr(oy + 1 + i, ox + 2, clip(f"  {bullet} {theme['name']:<24}", ow - 4))
                     self.scr.attroff(curses.A_REVERSE | curses.A_BOLD)
                 else:
                     col = curses.color_pair(2) if active else curses.color_pair(4)
                     self.scr.attron(col)
-                    self.scr.addstr(oy + 1 + i, ox + 2, f"  {bullet} {theme['name']:<24}")
+                    self.scr.addstr(oy + 1 + i, ox + 2, clip(f"  {bullet} {theme['name']:<24}", ow - 4))
                     self.scr.attroff(col)
             except Exception:
                 pass
@@ -3115,48 +3910,32 @@ class PocketTUI:
         if not self.show_keys:
             return
         h, w = self.scr.getmaxyx()
-
-        # (key label, description); description None marks a section heading
-        lines = []
-        for section in (SEC_NAV, SEC_PLAYER, SEC_OTHER):
-            if lines:
-                lines.append(("", None))
-            lines.append((section, None))
-            lines += [(r.label, r.desc) for r in KEYMAP if r.help and r.section == section]
-
-        ow = min(w - 6, 72)
-        oh = min(h - 2, len(lines) + 2)
-        ox = (w - ow) // 2
-        oy = max(1, (h - oh) // 2)
+        two  = w >= 78
+        cols = [help_lines(c) for c in HELP_COLUMNS] if two else [help_lines(SECTIONS)]
+        ow   = min(w, 80 if two else 46)
+        total            = max(len(c) for c in cols)
+        oh               = min(h, total + 2)
+        ox, oy           = (w - ow) // 2, (h - oh) // 2
         max_lines        = max(1, oh - 2)
-        self.keys_offset = max(0, min(self.keys_offset, len(lines) - max_lines))
+        self.keys_offset = max(0, min(self.keys_offset, total - max_lines))
 
-        self._overlay_box(oy, ox, oh, ow, title="Keymap")
-
-        for i, (key, action) in enumerate(lines[self.keys_offset: self.keys_offset + max_lines]):
-            try:
-                if action is None:
-                    self.scr.attron(curses.color_pair(2) | curses.A_BOLD)
-                    self.scr.addstr(oy + 1 + i, ox + 2, key)
-                    self.scr.attroff(curses.color_pair(2) | curses.A_BOLD)
+        self._overlay_box(oy, ox, oh, ow, title="Keys")
+        col_w = (ow - 4) // len(cols)
+        for n, lines in enumerate(cols):
+            x = ox + 2 + n * col_w
+            for i, (key, text) in enumerate(lines[self.keys_offset: self.keys_offset + max_lines]):
+                if text is None:
+                    self.scr.addstr(oy + 1 + i, x, key, curses.color_pair(2) | curses.A_BOLD)
                 else:
-                    self.scr.attron(curses.color_pair(3))
-                    self.scr.addstr(oy + 1 + i, ox + 4, f"{key:<16}")
-                    self.scr.attroff(curses.color_pair(3))
-                    self.scr.addstr(oy + 1 + i, ox + 21, trunc(action, ow - 23))
-            except Exception:
-                pass
+                    self.scr.addstr(oy + 1 + i, x + 1, key, curses.color_pair(3))
+                    self.scr.addstr(oy + 1 + i, x + 10, trunc(text, col_w - 11))
 
-        self.scr.attron(curses.color_pair(3))
-        try:
-            more = len(lines) - self.keys_offset - max_lines
-            if more > 0:
-                hint = f"↓ {more} more"
-                self.scr.addstr(oy + oh - 1, ox + ow - len(hint) - 4, hint)
-            self.scr.addstr(oy + oh - 1, ox + 2, "┤ ↑↓=scroll  ? / Esc = close ├")
-        except Exception:
-            pass
-        self.scr.attroff(curses.color_pair(3))
+        more = total - self.keys_offset - max_lines
+        hint = f" ↓ {more} more " if more > 0 else ""
+        close = "┤ ↑↓ scroll · Esc close ├" if total > max_lines else "┤ Esc close ├"
+        self.scr.addstr(oy + oh - 1, ox + 2, trunc(close, ow - 4 - len(hint)), curses.color_pair(3))
+        if hint:
+            self.scr.addstr(oy + oh - 1, ox + ow - len(hint) - 2, hint, curses.color_pair(3))
 
     def _sleep_options(self):
         """Return current sleep timer options list as (label, minutes)."""
@@ -3166,10 +3945,14 @@ class PocketTUI:
             ("30 minutes", 30),
             ("60 minutes", 60),
         ]
+        if self.mpv.is_running() and self.mpv.get_chapter_list():
+            opts.insert(0, ("End of chapter", -2))
         if self.sleep_timer_end:
             remaining = max(0, int(self.sleep_timer_end - time.time()))
             m, s = divmod(remaining, 60)
             opts.insert(0, (f"Cancel timer ({m}:{s:02d} left)", -1))
+        elif self.sleep_chapter:
+            opts.insert(0, ("Cancel timer (end of chapter)", -1))
         return opts
 
     def _draw_sleep_menu_overlay(self):
@@ -3177,30 +3960,32 @@ class PocketTUI:
             return
         h, w    = self.scr.getmaxyx()
         options = self._sleep_options()
-        ow      = 34
-        oh      = len(options) + 4
+        ow      = min(38, w)
+        oh      = min(len(options) + 4, h)
         ox      = (w - ow) // 2
         oy      = (h - oh) // 2
 
         self._overlay_box(oy, ox, oh, ow, title="Sleep Timer")
 
-        for i, (label, _) in enumerate(options):
-            sel = i == self.sleep_cursor
+        rows  = max(1, oh - 2)
+        first = max(0, min(self.sleep_cursor - rows // 2, len(options) - rows))
+        for i, (label, _) in enumerate(options[first: first + rows]):
+            sel = first + i == self.sleep_cursor
             try:
                 if sel:
                     self.scr.attron(curses.A_REVERSE | curses.A_BOLD)
-                    self.scr.addstr(oy + 1 + i, ox + 2, f"  {label:<26}")
+                    self.scr.addstr(oy + 1 + i, ox + 2, clip(f"  {label:<26}", ow - 4))
                     self.scr.attroff(curses.A_REVERSE | curses.A_BOLD)
                 else:
                     self.scr.attron(curses.color_pair(3))
-                    self.scr.addstr(oy + 1 + i, ox + 2, f"  {label:<26}")
+                    self.scr.addstr(oy + 1 + i, ox + 2, clip(f"  {label:<26}", ow - 4))
                     self.scr.attroff(curses.color_pair(3))
             except Exception:
                 pass
 
         self.scr.attron(curses.color_pair(3))
         try:
-            self.scr.addstr(oy + oh - 1, ox + 2, "┤ ↑↓=nav  Enter=select  Esc=close ├")
+            self.scr.addstr(oy + oh - 1, ox + 2, trunc("┤ Enter select · Esc close ├", ow - 4))
         except Exception:
             pass
         self.scr.attroff(curses.color_pair(3))
@@ -3211,7 +3996,7 @@ class PocketTUI:
         h, w  = self.scr.getmaxyx()
         title = self.unsub_target.get("title", "this podcast")
         msg   = f"Unsubscribe from: {trunc(title, 40)}?"
-        ow    = max(len(msg) + 8, 52)
+        ow    = min(max(len(msg) + 8, 52), w)
         oh    = 5
         ox    = (w - ow) // 2
         oy    = (h - oh) // 2
@@ -3369,11 +4154,7 @@ class PocketTUI:
         elif self.view == self.VIEW_EPISODES:
             self.play(self.current_pod, item)
         elif self.view == self.VIEW_QUEUE:
-            if item.get("file"):
-                self.play_file(item["file"])   # an uploaded file sitting in Up Next
-                return
-            pod_uuid = item.get("podcastUuid") or item.get("podcast_uuid") or item.get("podcast")
-            self.play({"uuid": pod_uuid, "title": item.get("podcastTitle", "")}, item)
+            self._play_queue_item(item)
         elif self.view == self.VIEW_FILES:
             self.play_file(item)
         elif self.view == self.VIEW_DISCOVER:
@@ -3419,7 +4200,10 @@ class PocketTUI:
         item = self._selected()
         if item is None:
             return
-        payload = self.api.up_next_episode(self._item_podcast_uuid(item), item)
+        if self.view == self.VIEW_FILES or item.get("file"):
+            payload = self.api.up_next_file(item.get("file") or item)
+        else:
+            payload = self.api.up_next_episode(self._item_podcast_uuid(item), item)
         if not payload:
             self.status("Cannot add to Up Next: Pocket Casts does not list this episode", error=True)
             return
@@ -3431,6 +4215,86 @@ class PocketTUI:
             else:
                 self.status(f"Up Next ({'next' if where == 'next' else 'last'}): {title}")
         threading.Thread(target=_add, daemon=True).start()
+
+    def _act_queue_move(self, delta):
+        """Swap the selected item with its neighbour. The first item is what
+        is current, so it stays put."""
+        i, j = self.q_cursor, self.q_cursor + delta
+        if not (0 <= i < len(self.queue_items) and 0 <= j < len(self.queue_items)):
+            return
+        if 0 in (i, j):
+            self.status("The current item stays first. Play another to change it")
+            return
+        items = list(self.queue_items)
+        items[i], items[j] = items[j], items[i]
+        self.queue_items = items
+        self._move_cursor(delta)
+        self._want_order = [e.get("uuid") for e in items]
+        threading.Thread(target=self._send_order, daemon=True).start()
+
+    def _send_order(self):
+        """Send the latest order asked for; quick key presses become one call."""
+        with self._queue_lock:
+            order, self._want_order = self._want_order, None
+            if not order:
+                return
+            rank = {uuid: n for n, uuid in enumerate(order)}
+
+            def _arrange(current):
+                # Anything we did not know about keeps its place at the end
+                return current[:1] + sorted(current[1:],
+                                            key=lambda e: rank.get(e["uuid"], len(rank)))
+
+            err = self.api.up_next_replace(_arrange)
+        if err:
+            self.status(f"Up Next failed: {err}", error=True)
+            if self._ctx() == "upnext":
+                self.load_queue(keep_cursor=True)
+
+    def _act_queue_confirm(self, what):
+        if len(self.queue_items) > (1 if what == "clear" else 2):
+            self.queue_confirm = what
+
+    def _close_queue_confirm(self):
+        self.queue_confirm = ""
+
+    def _key_queue_confirm(self, key):
+        what, self.queue_confirm = self.queue_confirm, ""
+        if key not in (ord("y"), ord("Y")):
+            return
+
+        def _arrange(current):
+            rest = current[1:]
+            if what == "clear":
+                return current[:1]
+            random.shuffle(rest)
+            return current[:1] + rest
+
+        def _run():
+            with self._queue_lock:
+                err = self.api.up_next_replace(_arrange)
+            if err:
+                self.status(f"Up Next failed: {err}", error=True)
+                return
+            self.status("Up Next cleared" if what == "clear" else "Up Next shuffled")
+            if self._ctx() == "upnext":
+                self.load_queue()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _draw_queue_confirm_overlay(self):
+        h, w = self.scr.getmaxyx()
+        msg  = (f"Remove the {len(self.queue_items) - 1} queued items?"
+                if self.queue_confirm == "clear" else "Shuffle the queued items?")
+        ow, oh = max(len(msg) + 8, 46), 5
+        ow = min(ow, w)
+        ox, oy = (w - ow) // 2, (h - oh) // 2
+        self._overlay_box(oy, ox, oh, ow, title="Up Next", danger=True)
+        try:
+            self.scr.addstr(oy + 1, ox + 2, trunc(msg, ow - 4))
+        except Exception:
+            pass
+        self._draw_badges_at(oy + 3, ox + 2, [("y", "confirm"), ("Esc", "cancel")])
 
     def _act_queue_remove(self):
         item = self._selected()
@@ -3447,6 +4311,77 @@ class PocketTUI:
             self.status(f"Removed from Up Next: {title}")
         threading.Thread(target=_remove, daemon=True).start()
 
+    def _act_star(self):
+        item = self._selected()
+        if item is None:
+            return
+        if item.get("file") or item.get("podcast") == FILE_PODCAST_UUID:
+            self.status("Uploaded files cannot be starred", error=True)
+            return
+        pod_uuid = self._item_podcast_uuid(item)
+        new      = not item.get("starred")
+        status   = int(item.get("playingStatus") or 0)
+        title    = item.get("title", "")[:40]
+        def _star():
+            err = self.api.set_star(pod_uuid, item.get("uuid", ""), new, status)
+            if err:
+                self.status(f"Star failed: {err}", error=True)
+                return
+            item["starred"] = new
+            if not new and self.view == self.VIEW_QUEUE and self.queue_mode == "starred":
+                self.queue_items = [e for e in self.queue_items if e is not item]
+                self.q_cursor    = min(self.q_cursor, max(0, len(self.queue_items) - 1))
+            self.status(f"{'Starred' if new else 'Unstarred'}: {title}")
+        threading.Thread(target=_star, daemon=True).start()
+
+    def _act_mark_played(self):
+        item = self._selected()
+        if item is None:
+            return
+        is_file = (self.view == self.VIEW_FILES or bool(item.get("file"))
+                   or item.get("podcast") == FILE_PODCAST_UUID)
+        target   = item.get("file") or item
+        uuid     = target.get("uuid", "")
+        pod_uuid = "" if is_file else self._item_podcast_uuid(item)
+        if not is_file and (item.get("unresolved") or not _UUID_RE.fullmatch(uuid or "")
+                            or not _UUID_RE.fullmatch(pod_uuid or "")):
+            self.status("Pocket Casts does not list this episode", error=True)
+            return
+        played = not is_played(item)
+        length = int(target.get("duration") or item.get("duration") or 0)
+        title  = item.get("title", "")[:40]
+
+        # The player would sync its own position over the new state
+        if self.playing_ep and self.playing_ep.get("uuid") == uuid:
+            self._play_gen += 1
+            self.loading_stream = False
+            self.mpv.quit()
+            self.playing_ep = self.playing_pod = None
+
+        def _mark():
+            if is_file:
+                err = self.api.sync_file(uuid, length if played else 0, 3 if played else 1)
+            elif played:
+                err = self.api.mark_played(pod_uuid, uuid)
+            else:
+                err = self.api.mark_unplayed(pod_uuid, uuid)
+            if err:
+                self.status(f"Sync failed: {err}", error=True)
+                return
+            for it in [item, target] + [f for f in self.files_items if f.get("uuid") == uuid]:
+                it["playingStatus"] = 3 if played else 1
+                it["playedUpTo"]    = length if played else 0
+            if played:
+                self.api.up_next_remove([uuid])
+            gone = (self.queue_mode == "in_progress"
+                    or (self.queue_mode == "up_next" and played))
+            if self.view == self.VIEW_QUEUE and gone:
+                self.queue_items = [e for e in self.queue_items if e is not item]
+                self.q_cursor    = min(self.q_cursor, max(0, len(self.queue_items) - 1))
+            self.status(f"Marked as {'played' if played else 'not played'}: {title}")
+
+        threading.Thread(target=_mark, daemon=True).start()
+
     def _act_reload(self):
         if self.view == self.VIEW_PODCASTS:
             self.load_podcasts()
@@ -3462,7 +4397,7 @@ class PocketTUI:
             return
         if self.mpv.is_running():
             self.mpv.pause_toggle()
-            if self.playing_pod and self.playing_ep:
+            if self.mpv.get_paused() and self.playing_pod and self.playing_ep:
                 pos = self.mpv.get_position()
                 self._remember_position(pos)
                 self._push_sync(pos)
@@ -3482,19 +4417,72 @@ class PocketTUI:
         else:
             self.mpv.prev_chapter()
 
+    def _act_chapter_list(self):
+        if not self.mpv.get_chapter_list():
+            self.status("This one has no chapters")
+            return
+        self.show_chapters  = True
+        self.chapter_cursor = max(0, self.mpv.get_chapter())
+
+    def _close_chapters(self):
+        self.show_chapters = False
+
+    def _key_chapters(self, key):
+        total = len(self.mpv.get_chapter_list())
+        step  = {curses.KEY_DOWN: 1, ord("j"): 1, curses.KEY_UP: -1, ord("k"): -1,
+                 curses.KEY_NPAGE: 10, curses.KEY_PPAGE: -10}.get(key)
+        if step:
+            self.chapter_cursor = max(0, min(total - 1, self.chapter_cursor + step))
+        elif key in _ENTER:
+            self.mpv.set_chapter(self.chapter_cursor)
+            self.show_chapters = False
+        elif key == ord("C"):
+            self.show_chapters = False
+
     def _act_speed(self, direction):
         self.speed_idx = max(0, min(len(SPEEDS) - 1, self.speed_idx + direction))
         if self.mpv.is_running():
             self.mpv.set_speed(SPEEDS[self.speed_idx])
+        # Remembered for this podcast or file, and the default for ones not set yet
+        self.default_speed_idx = self.speed_idx
+        if self.playing_pod:
+            save_speed(speed_key(self.playing_pod, self.playing_ep), self.speed_idx)
         self.status(f"Speed: {SPEEDS[self.speed_idx]}x")
         self._save_prefs()
 
     def _act_cycle_silence(self):
         self.skip_silence = (self.skip_silence + 1) % 4
         if self.mpv.is_running():
-            self.mpv.set_skip_silence(self.skip_silence)
+            self.mpv.set_filters(self.skip_silence, self.boost)
         labels = ["off", "normal", "medium", "aggressive"]
         self.status(f"Skip silence: {labels[self.skip_silence]}")
+        self._save_prefs()
+
+    def _act_volume(self, direction):
+        self.volume = max(0, min(VOLUME_MAX, self.volume + direction * VOLUME_STEP))
+        self.muted  = False
+        if self.mpv.is_running():
+            self.mpv.set_mute(False)
+            self.mpv.set_volume(self.volume)
+        self.status(f"Volume: {self.volume}%")
+        self._save_prefs()
+
+    def _act_mute(self):
+        self.muted = not self.muted
+        if self.mpv.is_running():
+            self.mpv.set_mute(self.muted)
+        self.status("Muted" if self.muted else f"Volume: {self.volume}%")
+
+    def _act_boost(self):
+        self.boost = not self.boost
+        if self.mpv.is_running():
+            self.mpv.set_filters(self.skip_silence, self.boost)
+        self.status(f"Voice boost: {'on' if self.boost else 'off'}")
+        self._save_prefs()
+
+    def _act_autoplay(self):
+        self.autoplay = not self.autoplay
+        self.status(f"Continue with Up Next: {'on' if self.autoplay else 'off'}")
         self._save_prefs()
 
     def _act_sleep_menu(self):
@@ -3512,7 +4500,9 @@ class PocketTUI:
         self.keys_offset = 0
 
     def _save_prefs(self):
-        save_prefs(self.THEMES[self.current_theme]["name"], self.speed_idx, self.skip_silence)
+        save_prefs(self.THEMES[self.current_theme]["name"], self.default_speed_idx,
+                   self.skip_silence,
+                   self.volume, self.boost, self.autoplay)
 
     # ── Overlay key handlers and closers ──
 
@@ -3555,8 +4545,14 @@ class PocketTUI:
             _, mins = options[min(self.sleep_cursor, len(options) - 1)]
             if mins == -1:
                 self.sleep_timer_end = 0
+                self.sleep_chapter   = False
                 self.status("Sleep timer cancelled.")
+            elif mins == -2:
+                self.sleep_timer_end = 0
+                self.sleep_chapter, self._sleep_target = True, None
+                self.status("Sleep timer: end of chapter")
             else:
+                self.sleep_chapter = False
                 self.sleep_timer_end = time.time() + mins * 60
                 self.status(f"Sleep timer set: {mins} min")
             self.show_sleep_menu = False
@@ -3733,7 +4729,7 @@ class PocketTUI:
         # Player: separator(1) + player(4) + footer already counted = 5 extra
         # Matches draw(): player_h=6 includes separator, player draws at h-player_h
         # content_h = h - 3 - player_h - 1
-        player_h = 6 if (self.mpv.is_running() or self.playing_ep) else 0
+        player_h = player_height(h) if (self.mpv.is_running() or self.playing_ep) else 0
         return h - 3 - player_h - 1
 
     # ─────────────────────────────────────────
@@ -3789,6 +4785,8 @@ class PocketTUI:
                         "title": recent.get("podcastTitle", ""),
                     }
                 self.playing_ep = recent
+                self.speed_idx  = load_speed(speed_key(self.playing_pod, recent),
+                                             self.default_speed_idx)
                 self.status(f"Last played: {recent.get('title', '')[:50]}")
             except Exception as e:
                 self.status(f"Resume error: {e}", error=True)
@@ -3800,23 +4798,107 @@ class PocketTUI:
     # ─────────────────────────────────────────
 
     def run(self):
+        self.open_control()
         self.load_podcasts()
         self._load_last_played()
 
         while True:
-            self.mpv.poll()
-            self._adopt_mpv_duration()
-            self.draw()
-            self.sync_position()
-            self.check_finished()
-            self.check_sleep_timer()
-
+            self.tick()
             self.scr.timeout(100)
             key = self.scr.getch()
             if key != -1 and not self.handle_key(key):
                 break
 
         self.shutdown()
+
+    def open_control(self):
+        """Listen for `pocketcli pause` and friends. Optional: the player
+        works the same when the socket cannot be made."""
+        self._ctl = None
+        path = control_path(os.getpid())
+        try:
+            path.unlink(missing_ok=True)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.bind(str(path))
+            os.chmod(path, 0o600)
+            sock.setblocking(False)
+            self._ctl = sock
+        except OSError:
+            pass
+
+    def _poll_control(self):
+        if not getattr(self, "_ctl", None):
+            return
+        try:
+            data = self._ctl.recv(256)
+        except OSError:
+            return
+        self.run_command(data.decode("utf-8", "replace"))
+
+    def run_command(self, text):
+        name, _, arg = text.strip().partition(" ")
+        running = self.mpv.is_running()
+        if name == "toggle":
+            self._act_toggle_play()
+        elif name == "play":
+            if not running or self.mpv.get_paused():
+                self._act_toggle_play()
+        elif name == "pause":
+            if running and not self.mpv.get_paused():
+                self._act_toggle_play()
+        elif name == "seek" and running:
+            try:
+                self.mpv.seek(int(arg))
+            except ValueError:
+                pass
+        elif name == "next":
+            self._skip_to_next()
+
+    def _skip_to_next(self):
+        """Play what follows the current item in Up Next, and take the current
+        one out of the queue, as "next" does in the apps. Its position is kept."""
+        ep, gen = self.playing_ep, self._play_gen
+        uuid = (ep or {}).get("uuid", "")
+        is_file = (self.playing_pod or {}).get("uuid") == "__files__"
+
+        def _run():
+            try:
+                items = self._up_next_items()
+            except Exception as e:
+                self.status(f"Up Next failed: {self.api._err(e)}", error=True)
+                return
+            index, item = self._pick_next(is_file, uuid, items)
+            if not item:
+                self.status("Nothing next")
+                return
+            if gen != self._play_gen:
+                return
+            if index is not None:
+                self.api.up_next_remove([uuid])
+            self._next_cmd = (gen, item)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _play_next_command(self):
+        if not getattr(self, "_next_cmd", None):
+            return
+        (gen, item), self._next_cmd = self._next_cmd, None
+        if gen == self._play_gen and not self.loading_stream:
+            self._play_queue_item(item)
+
+    def tick(self):
+        """One pass of the main loop, apart from reading the keyboard."""
+        self._poll_control()
+        self.mpv.poll()
+        self._adopt_mpv_duration()
+        self._watch_pause()
+        self._write_status()
+        self.draw()
+        self.sync_position()
+        self.check_finished()
+        self._continue_up_next()
+        self._play_next_command()
+        self.check_sleep_timer()
 
     def _adopt_mpv_duration(self):
         """Keep the length mpv measured on the playing item.
@@ -3836,6 +4918,126 @@ class PocketTUI:
             if f.get("uuid") == ep.get("uuid"):
                 f["duration"] = dur
 
+    def _watch_pause(self):
+        """Sync on pause and catch up on resume, however it was done: Space,
+        `pocketcli pause`, media keys through mpv-mpris, or mpv itself."""
+        running = self.mpv.is_running() and not self.loading_stream
+        paused  = self.mpv.get_paused() if running else None
+        before  = getattr(self, "_was_paused", None)
+        self._was_paused = paused
+        if None in (before, paused) or paused == before:
+            return
+        if paused:
+            self._paused_at = time.time()
+            pos = self.mpv.get_position()
+            if self.playing_pod and self.playing_ep and pos:
+                self._remember_position(pos)
+                self._push_sync(pos)
+        elif self._paused_at:
+            self._on_resume(self._paused_at)
+            self._paused_at = None
+
+    def _on_resume(self, paused_at):
+        """After a long pause back up a little. For an uploaded file, first
+        check whether another device moved on in the meantime."""
+        away = time.time() - paused_at
+        if away < 60:
+            return
+        self.last_sync = time.time()     # no periodic sync while we check
+        pod, ep, gen = self.playing_pod, self.playing_ep, self._play_gen
+        rewind = resume_rewind(away)
+        if not ep or (pod or {}).get("uuid") != "__files__":
+            if rewind:
+                self.mpv.seek(-rewind)
+            return
+
+        def _check():
+            moved = self._refresh_file(ep, since=paused_at)
+            if gen != self._play_gen:
+                return
+            if moved is not None and abs(moved - self.mpv.get_position()) > 10:
+                self.mpv.seek_to(max(0, moved - RESUME_REWIND))
+                self.status(f"Continuing from another device: {fmt_dur(moved)}")
+            elif rewind:
+                self.mpv.seek(-rewind)
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _refresh_file(self, file, since=None):
+        """Take a newer position of a file from the server. Returns it, or
+        None when ours is as recent or the server cannot be asked."""
+        try:
+            info = self.api.file_info(file.get("uuid"))
+        except Exception:
+            return None
+        theirs = _millis(info.get("playedUpToModified"))
+        ours   = int(since * 1000) if since else _millis(file.get("playedUpToModified"))
+        if theirs <= ours + 2000:
+            return None
+        for key in ("playedUpTo", "playedUpToModified", "playingStatus"):
+            if key in info:
+                file[key] = info[key]
+        return int(info.get("playedUpTo") or 0)
+
+    def _status_snapshot(self):
+        ep, pod = self.playing_ep, self.playing_pod
+        running = self.mpv.is_running()
+        if running:
+            state = "paused" if self.mpv.get_paused() else "playing"
+            pos, dur = self.mpv.get_position(), self.mpv.get_duration()
+        else:
+            state = "stopped"
+            pos = (ep or {}).get("playedUpTo", 0) or 0
+            dur = (ep or {}).get("duration", 0) or 0
+        pos, dur = int(pos or 0), int(dur or 0)
+        chapter = ""
+        chapters = self.mpv.get_chapter_list() if running else []
+        idx = self.mpv.get_chapter() if running else 0
+        if chapters and 0 <= idx < len(chapters) and isinstance(chapters[idx], dict):
+            chapter = clean_text(chapters[idx].get("title", ""))
+        return {
+            "pid":      os.getpid(),
+            "state":    state if ep else "idle",
+            "title":    clean_text((ep or {}).get("title", "")),
+            "podcast":  clean_text((pod or {}).get("title", "")),
+            "chapter":  chapter,
+            "position": pos,
+            "duration": dur,
+            "percent":  int(pos * 100 / dur) if dur and pos <= dur else 0,
+            "speed":    SPEEDS[self.speed_idx],
+            "volume":   0 if self.muted else self.volume,
+        }
+
+    def _write_status(self):
+        """Keep the status file for `pocketcli status` current, at most
+        once a second and only when something changed."""
+        now = time.time()
+        if now - getattr(self, "_status_at", 0) < 1:
+            return
+        self._status_at = now
+        snap = self._status_snapshot()
+        if snap == getattr(self, "_status_last", None):
+            return
+        self._status_last = snap
+        path = status_path()
+        tmp  = path.with_name(path.name + f".{os.getpid()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _remove_status(self):
+        try:
+            path = status_path()
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("pid") == os.getpid():
+                path.unlink()
+        except (OSError, ValueError, AttributeError):
+            pass
+
     def shutdown(self):
         """Final sync on exit. Waits for it, or the process would end first."""
         self._play_gen += 1
@@ -3846,6 +5048,10 @@ class PocketTUI:
         else:
             self.mpv.quit()
         self._save_prefs()
+        self._remove_status()
+        if getattr(self, "_ctl", None):
+            self._ctl.close()
+            control_path(os.getpid()).unlink(missing_ok=True)
 
 
 # ─────────────────────────────────────────────
@@ -3871,11 +5077,95 @@ def main(stdscr):
         tui.shutdown()
 
 
+CONTENT_TYPES = {
+    ".mp3": "audio/mpeg", ".m4a": "audio/x-m4a", ".m4b": "audio/x-m4b", ".aac": "audio/aac",
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".wav": "audio/wav",
+    ".mp4": "video/mp4",
+}
+
+
+def media_duration(path):
+    """Length in seconds by ffprobe, 0 when it cannot tell."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", os.path.abspath(path)],
+            capture_output=True, text=True, timeout=60).stdout
+        return int(float(out.strip()))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def cli_files(args):
+    """`pocketcli files` and `pocketcli upload FILE...`. Returns the exit code."""
+    command, paths = args[0], args[1:]
+    if command == "upload":
+        if not paths:
+            print("pocketcli: upload needs a file: upload book.m4b", file=sys.stderr)
+            return 2
+        for path in paths:
+            if not os.path.isfile(path):
+                print(f"pocketcli: no such file: {path}", file=sys.stderr)
+                return 2
+            if Path(path).suffix.lower() not in CONTENT_TYPES:
+                print(f"pocketcli: not an audio file: {path}", file=sys.stderr)
+                return 2
+    token = load_token()
+    if not token:
+        print("pocketcli: not logged in. Run 'pocketcli' first.", file=sys.stderr)
+        return 1
+    api = API(token)
+    try:
+        if command == "upload":
+            have = {f.get("title") for f in api.files()}
+            for path in paths:
+                title = Path(path).name
+                if title in have:
+                    print(f"Skipped, already in your files: {title}")
+                    continue
+                used, total = api.files_usage()
+                if total and used + os.path.getsize(path) > total:
+                    print(f"pocketcli: not enough space for {title}", file=sys.stderr)
+                    return 1
+
+                def _progress(sent, size, name=clean_text(title)):
+                    if sys.stdout.isatty():
+                        print(f"\r{sent * 100 // max(1, size):3d}%  {name}", end="", flush=True)
+
+                api.upload_file(path, title, CONTENT_TYPES[Path(path).suffix.lower()],
+                                media_duration(path), _progress)
+                have.add(title)
+                print(("\r" if sys.stdout.isatty() else "") + f"Uploaded: {clean_text(title)}")
+        else:
+            for f in sorted(api.files(), key=lambda f: f.get("title", "")):
+                print(f"{fmt_dur(f.get('duration')):>9}  {clean_text(f.get('title', ''))}")
+        used, total = api.files_usage()
+        print(f"{fmt_size(used)} of {fmt_size(total)} used")
+    except KeyboardInterrupt:
+        print("\npocketcli: stopped", file=sys.stderr)
+        return 130
+    except (AuthExpired, httpx.HTTPError, RuntimeError, OSError, ValueError) as e:
+        print(f"\npocketcli: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 USAGE = f"""pocketcli {VERSION} - terminal client for Pocket Casts
 
 Usage: pocketcli [option]
 
   (no option)   start the player
+  status        what is playing, in one line (for status bars)
+  status --json the same as JSON
+  status --watch
+                print it again each time it changes (also with --json)
+  play, pause, toggle
+                control the running player
+  next          skip to the next item in Up Next
+  seek SECONDS  jump forward, or back with a negative number: seek -30
+  files         list your uploaded files and the space used
+  upload FILE...
+                upload audiobooks or audio to your Pocket Casts files
   --keys        print the keymap as Markdown
   --logout      forget the saved login
   --version     print the version
@@ -3887,7 +5177,29 @@ def cli(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
         opt = args[0]
-        if opt in ("--version", "-V"):
+        if opt == "status" and "--watch" in args[1:]:
+            watch_status("--json" in args[1:])
+        elif opt in ("files", "upload"):
+            return cli_files(args)
+        elif opt in CONTROL_COMMANDS:
+            command = opt
+            if opt == "seek":
+                if len(args) < 2 or not re.fullmatch(r"[+-]?\d+", args[1]):
+                    print("pocketcli: seek needs a number of seconds, like seek 30 or seek -30",
+                          file=sys.stderr)
+                    return 2
+                command = f"seek {int(args[1])}"
+            err = send_command(command)
+            if err:
+                print(f"pocketcli: {err}", file=sys.stderr)
+                return 1
+        elif opt == "status":
+            st = read_status()
+            if "--json" in args[1:]:
+                print(json.dumps(st, ensure_ascii=False))
+            else:
+                print(status_line(st))
+        elif opt in ("--version", "-V"):
             print(f"pocketcli {VERSION} ({BUILD})")
         elif opt in ("--help", "-h"):
             print(USAGE, end="")

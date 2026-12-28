@@ -54,16 +54,22 @@ Log in with your Pocket Casts email and password the first time, and you are in.
 
 **Listening**
 - **Bidirectional sync**: playback position goes back to Pocket Casts every 30s, on pause and on exit. A failed sync is shown instead of dropped silently
+- **Queue control**: add episodes and books, reorder, shuffle or clear Up Next
 - **Up Next**: what you play becomes the current item of your Pocket Casts Up Next, so the phone app follows along. A tab shows the queue, `a` / `A` add episodes, `x` removes
 - **Resume on launch**: opens with the last played episode ready to go, press space to continue. Resuming backs up 5 seconds for context
-- **Speed control**: 0.5x to 3.0x without pitch change
+- **Speed control**: 0.5x to 3.0x in 0.1 steps without pitch change, remembered for each podcast and each book on this computer
+- **Continue with Up Next**: when an episode ends, the next one in the queue starts (`c` turns it off)
+- **Volume and voice boost**: up to 150%, mute, and a boost that brings quiet voices up
 - **Skip silence**: 3 levels (normal / medium / aggressive), applied right away while playing
-- **Chapters**: shows the current chapter name, jump with `n` / `N`
-- **Sleep timer**: 5, 15, 30 or 60 minutes. Pauses playback and syncs position when it fires
-- **Files support**: audiobooks and custom uploads with progress tracking (Pocket Casts Plus)
+- **Chapters**: shows the current chapter name, jump with `n` / `N` or pick one from the list with `C`. Reads the chapters in the audio file and, when it has none, Podcasting 2.0 chapters
+- **Sleep timer**: 5, 15, 30 or 60 minutes, or the end of the chapter. Pauses playback and syncs position when it fires
+- **Audiobooks and files**: progress synced with your phone, uploads from the terminal, and time left in the chapter and the book at your speed (Pocket Casts Plus)
+- **Series**: when a numbered book ends ("Book 01 - Author - Title"), the next one starts
+- **Picks up where you were**: backs up a little more the longer you were away, and follows along if you moved on with another device
 
 **Browsing**
-- **Full TUI**: podcasts, episodes, in progress, new, starred, files, discover and Up Next, each in its own tab
+- **Full TUI**: podcasts, episodes, in progress, new, starred, files, discover, Up Next and history, each in its own tab
+- **Mark and star**: `m` marks as played or not played, `s` stars. Episodes are listed newest first
 - **Discover tab**: Trending, Popular and Featured lists, plus search and subscribe via iTunes
 - **Search**: press `/` to search episode titles and descriptions, or find new podcasts
 - **Episode status**: ● played, ◐ in progress, ○ not played
@@ -71,7 +77,7 @@ Log in with your Pocket Casts email and password the first time, and you are in.
 - **Manage your library**: subscribe, unsubscribe and delete uploaded files without opening the app
 
 **Looks and comfort**
-- **20 built-in themes**: press `t` to switch, or add your own
+- **21 built-in themes**: press `t` to switch, or add your own. `terminal` follows your terminal's colors
 - **Truecolor support**: exact hex colors on compatible terminals, ANSI fallback otherwise
 - **Remembers your settings**: theme, speed and skip silence are kept between runs
 - **Keymap overlay**: press `?` to see every key (scrolls on small terminals)
@@ -164,46 +170,97 @@ pocketcli --logout    # forget the saved login
 
 Press `?` inside the app for this list. The tables below are generated with `pocketcli --keys`, so they always match what the app does.
 
-### Navigation
-
-| Key | Action |
-|-----|--------|
-| `Tab` | Focus: content, tab bar, sub-menu |
-| `Shift+Tab` | Focus: reverse direction |
-| `← →` | Move between tabs or sub-menu items when focused |
-| `1-7` | Jump directly to tab |
-| `↑↓ / j k` | Navigate list |
-| `PgUp PgDn` | Jump page |
-| `Home End / g G` | Jump to top / bottom |
-| `Enter` | Open, play or subscribe to the selected item |
-| `Esc` | Back / close overlay / drop focus |
-| `Backspace / b` | Back to the podcast list (episode list) |
-| `/` | Search episodes or discover podcasts |
-| `d` | Show episode description and chapters |
-| `u` | Unsubscribe from selected podcast (Podcasts tab) |
-| `x` | Delete selected file from cloud (Files tab) |
-| `a / A` | Add to Up Next: at the end / right after the current one |
-| `x` | Remove from Up Next (Up Next tab) |
-| `r` | Reload the current list |
-
-### Player
+### Playback
 
 | Key | Action |
 |-----|--------|
 | `Space / p` | Play / Pause |
-| `← →` | Seek -30 / +30 seconds |
-| `n / N` | Next / previous chapter |
+| `← →` | Seek -15 / +30 seconds |
 | `] / [` | Speed up / down |
-| `S` | Skip silence: off / normal / medium / aggressive |
-| `z` | Sleep timer (5 / 15 / 30 / 60 min) |
+| `n / N` | Next / previous chapter |
+| `C` | Chapter list: jump to any chapter |
+| `z` | Sleep timer (5 / 15 / 30 / 60 min, or end of chapter) |
+| `c` | Continue with Up Next when an episode ends: on / off |
 
-### Other
+### Sound
 
 | Key | Action |
 |-----|--------|
+| `+ / -` | Volume up / down (up to 150%) |
+| `M` | Mute / unmute |
+| `v` | Voice boost: even out quiet voices |
+| `S` | Skip silence: off / normal / medium / aggressive |
+
+### Episodes and files
+
+| Key | Action |
+|-----|--------|
+| `Enter` | Open, play or subscribe to the selected item |
+| `d` | Show episode description and chapters |
+| `m` | Mark the selected episode as played / not played |
+| `s` | Star / unstar the selected episode |
+| `/` | Search episodes or discover podcasts |
+| `r` | Reload the current list |
+| `u` | Unsubscribe from selected podcast (Podcasts tab) |
+| `x` | Delete selected file from cloud (Files tab) |
+
+### Up Next
+
+| Key | Action |
+|-----|--------|
+| `a / A` | Add to Up Next: at the end / right after the current one |
+| `K / J` | Move the selected item up / down (Up Next tab) |
+| `x` | Remove from Up Next (Up Next tab) |
+| `R` | Shuffle what is queued (Up Next tab) |
+| `X` | Clear the queue, keeping the current item (Up Next tab) |
+
+### Getting around
+
+| Key | Action |
+|-----|--------|
+| `1-8` | Jump directly to tab |
+| `↑↓ / j k` | Navigate list |
+| `PgUp PgDn` | Jump page |
+| `Home End / g G` | Jump to top / bottom |
+| `Tab` | Focus: content, tab bar, sub-menu |
+| `Shift+Tab` | Focus: reverse direction |
+| `← →` | Move between tabs or sub-menu items when focused |
+| `Esc` | Back / close overlay / drop focus |
+| `Backspace / b` | Back to the podcast list (episode list) |
 | `t` | Theme selector |
 | `?` | Keymap overlay |
 | `q` | Quit (saves position) |
+
+The bottom bar shows the keys for the tab you are on, and the layout follows the size of the terminal.
+
+---
+
+## Control from the command line
+
+With the player running, these work from another terminal, a key binding or a status bar:
+
+```bash
+pocketcli toggle          # also: play, pause
+pocketcli next            # skip to the next item in Up Next
+pocketcli seek 30         # or: seek -30
+pocketcli status          # one line; add --json for JSON
+pocketcli status --watch  # prints again each time it changes
+```
+
+`next` takes the current item out of Up Next, as the apps do. Media keys and desktop widgets work through [mpv-mpris](https://github.com/hoyon/mpv-mpris) when it is installed.
+
+---
+
+## Audiobooks
+
+```bash
+pocketcli upload "Book 01 - Author - Title.m4b"   # one or more files
+pocketcli files                                   # list them and the space used
+```
+
+The file name becomes the title. A file with a title you already have is skipped. `ffprobe` (part of ffmpeg) is used to send the length.
+
+Books follow each other when their names are numbered the same way: `Book 01 - Author - Title`, `Book 02 - Author - Other title`, or `Name Part 1`, `Name Part 2`. After the last one, the next file in Up Next plays. A book is never followed by a podcast.
 
 ---
 
@@ -225,7 +282,9 @@ Press `z` while playing to open the sleep timer menu. Move with `↑↓` and con
 
 ## Themes
 
-20 built-in themes: ayu-mirage-dark, catppuccin, catppuccin-latte, dracula, ember, ethereal, everforest, flexoki-light, gruvbox, hackerman, kanagawa, matte-black, miasma, neon-blade-runner, nord, osaka-jade, ristretto, rose-pine, tokyo-night, vantablack.
+21 built-in themes: ayu-mirage-dark, catppuccin, catppuccin-latte, dracula, ember, ethereal, everforest, flexoki-light, gruvbox, hackerman, kanagawa, matte-black, miasma, neon-blade-runner, nord, osaka-jade, ristretto, rose-pine, terminal, tokyo-night, vantablack.
+
+`terminal` uses your terminal's own palette, so it works on light and dark backgrounds.
 
 To add your own, create a `.toml` file in `~/.config/pocketcli/themes/`:
 
@@ -237,6 +296,8 @@ green     = "#a6e3a1"
 yellow    = "#f9e2af"
 red       = "#f38ba8"
 ```
+
+A color can also be one of the terminal's own: `default`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan` or `white`.
 
 User themes override built-ins with the same name.
 
