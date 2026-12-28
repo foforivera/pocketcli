@@ -4,7 +4,7 @@
 
 **Pocket Casts in your terminal.**
 
-Browse your podcasts, play episodes and audiobooks, and keep your progress in sync with the Pocket Casts app on your phone.
+Podcasts and audiobooks, in sync with your phone. No browser, no Electron.
 
 ![Linux](https://img.shields.io/badge/Linux-supported-2ea44f?logo=linux&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-supported-2ea44f?logo=apple&logoColor=white)
@@ -12,165 +12,102 @@ Browse your podcasts, play episodes and audiobooks, and keep your progress in sy
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Install](#installation) · [First run](#first-run) · [Keys](#keys) · [Themes](#themes) · [Notes](#notes)
+[Install](#install) · [Features](#features) · [Keys](#keys) · [Audiobooks](#audiobooks) · [Themes](#themes)
 
 </div>
 
-> Because sometimes you just want to listen to podcasts without opening a browser, a PWA, an Electron app, and accidentally 47 Chrome tabs.
+```text
+ P O C K E T C L I
+ [1]  [2]  [3]  [4]  [5] Files  [6]  [7]  [8]
+─────────────────────────────────────────────────────────────────────────────────
+ ● A Field Guide to Rivers.m4b                       8:10:00/8:10:00  2026-11-17
+ ◐ Book 01 - Ada Byron - The Long Orbit.m4b         4:12:00/11:23:20  2026-11-20
+ ○ Book 02 - Ada Byron - The Return Signal.m4b              10:36:40  2026-11-19
+ ○ Book 03 - Ada Byron - Last Light.m4b                     12:15:00  2026-11-18
+ ◐ Night Walks.mp3                                     33:00/1:30:00  2026-11-16
 
-Built with Python and `curses`, with [mpv](https://mpv.io) doing the playback. No Electron. No browser. Just a terminal.
-
----
-
-## Quick start
-
-```bash
-# Arch / CachyOS / EndeavourOS / Manjaro
-paru -S pocketcli
-
-# macOS (needs Homebrew)
-git clone https://github.com/foforivera/pocketcli && cd pocketcli && bash install-macos.sh
-
-# then
-pocketcli
+  Enter play   a/A up next   m played   x delete   ? keys   q quit
 ```
 
-Log in with your Pocket Casts email and password the first time, and you are in.
+> Because sometimes you just want to listen to podcasts without opening a browser, a PWA, an Electron app, and accidentally 47 Chrome tabs.
 
----
+## Install
 
-## Does it run on my system?
+**Arch, CachyOS, EndeavourOS, Manjaro**
 
-| System | Status | How |
-|--------|--------|-----|
-| Arch and friends | ✅ Yes | AUR package or `install-linux.sh` |
-| macOS | ✅ Yes | `install-macos.sh` (Homebrew) |
-| Other Linux (Debian, Ubuntu, Fedora...) | ✅ Yes | [Manual install](#manual-any-linux-or-macos) |
-| Windows | ⚠️ Through WSL | Run it inside WSL. Native Windows has no `curses`, and the mpv control socket works differently there |
+```bash
+paru -S pocketcli
+```
 
----
+**macOS and other Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/foforivera/pocketcli/main/install.sh | bash
+```
+
+Then run `pocketcli` and log in with your Pocket Casts account.
+
+The script installs what is missing (mpv, Python 3.10+, `httpx`) with Homebrew, apt, dnf, pacman or zypper, and puts `pocketcli` in `~/.local/bin`. It asks for `sudo` only if a system package is missing. You can [read it](install.sh) before running it. On macOS you need [Homebrew](https://brew.sh) first.
+
+To update, run the same command again (`paru -Syu pocketcli` on Arch).
+
+<details>
+<summary><b>Other ways: pipx, from a clone, uninstall</b></summary>
+
+With [pipx](https://pipx.pypa.io) or [uv](https://docs.astral.sh/uv/), after installing mpv yourself:
+
+```bash
+pipx install git+https://github.com/foforivera/pocketcli
+```
+
+```bash
+uv tool install git+https://github.com/foforivera/pocketcli
+```
+
+From a clone:
+
+```bash
+git clone https://github.com/foforivera/pocketcli
+cd pocketcli && bash install.sh
+```
+
+Uninstall what the script installed:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/foforivera/pocketcli/main/install.sh | bash -s -- --uninstall
+```
+
+**Windows:** use it inside WSL. Native Windows has no `curses`.
+
+</details>
 
 ## Features
 
-**Listening**
-- **Bidirectional sync**: playback position goes back to Pocket Casts every 30s, on pause and on exit. A failed sync is shown instead of dropped silently
-- **Queue control**: add episodes and books, reorder, shuffle or clear Up Next
-- **Up Next**: what you play becomes the current item of your Pocket Casts Up Next, so the phone app follows along. A tab shows the queue, `a` / `A` add episodes, `x` removes
-- **Resume on launch**: opens with the last played episode ready to go, press space to continue. Resuming backs up 5 seconds for context
-- **Speed control**: 0.5x to 3.0x in 0.1 steps without pitch change, remembered for each podcast and each book on this computer
-- **Continue with Up Next**: when an episode ends, the next one in the queue starts (`c` turns it off)
-- **Volume and voice boost**: up to 150%, mute, and a boost that brings quiet voices up
-- **Skip silence**: 3 levels (normal / medium / aggressive), applied right away while playing
-- **Chapters**: shows the current chapter name, jump with `n` / `N` or pick one from the list with `C`. Reads the chapters in the audio file and, when it has none, Podcasting 2.0 chapters
-- **Sleep timer**: 5, 15, 30 or 60 minutes, or the end of the chapter. Pauses playback and syncs position when it fires
-- **Audiobooks and files**: progress synced with your phone, uploads from the terminal, and time left in the chapter and the book at your speed (Pocket Casts Plus)
-- **Series**: when a numbered book ends ("Book 01 - Author - Title"), the next one starts
-- **Picks up where you were**: backs up a little more the longer you were away, and follows along if you moved on with another device
-
-**Browsing**
-- **Full TUI**: podcasts, episodes, in progress, new, starred, files, discover, Up Next and history, each in its own tab
-- **Mark and star**: `m` marks as played or not played, `s` stars. Episodes are listed newest first
-- **Discover tab**: Trending, Popular and Featured lists, plus search and subscribe via iTunes
-- **Search**: press `/` to search episode titles and descriptions, or find new podcasts
-- **Episode status**: ● played, ◐ in progress, ○ not played
-- **Episode descriptions**: press `d` to read the description with chapter breakdown
-- **Manage your library**: subscribe, unsubscribe and delete uploaded files without opening the app
-
-**Looks and comfort**
-- **21 built-in themes**: press `t` to switch, or add your own. `terminal` follows your terminal's colors
-- **Truecolor support**: exact hex colors on compatible terminals, ANSI fallback otherwise
-- **Remembers your settings**: theme, speed and skip silence are kept between runs
-- **Keymap overlay**: press `?` to see every key (scrolls on small terminals)
-
----
-
-## Requirements
-
-- Python 3.10+ and the `httpx` package
-- [mpv](https://mpv.io)
-- A Pocket Casts account
-- Pocket Casts Plus, only if you want Files / audiobooks
-
----
-
-## Installation
-
-### Arch Linux / CachyOS / EndeavourOS / Manjaro (AUR)
-
-```bash
-paru -S pocketcli      # or: yay -S pocketcli
-```
-
-### Arch Linux (from the repo)
-
-```bash
-git clone https://github.com/foforivera/pocketcli 2>/dev/null || git -C pocketcli pull
-cd pocketcli
-bash install-linux.sh
-```
-
-### macOS
-
-You need [Homebrew](https://brew.sh). The installer adds mpv, a recent Python if yours is too old, and `httpx`.
-
-```bash
-git clone https://github.com/foforivera/pocketcli 2>/dev/null || git -C pocketcli pull
-cd pocketcli
-bash install-macos.sh
-```
-
-It installs to `~/.local/bin` and adds that folder to your PATH for zsh, bash and fish. Open a new terminal afterwards.
-
-### Manual (any Linux or macOS)
-
-Install the dependencies:
-
-```bash
-# Arch
-sudo pacman -S mpv python-httpx
-# Debian / Ubuntu
-sudo apt install mpv python3-httpx
-# Fedora
-sudo dnf install mpv python3-httpx
-# macOS
-brew install mpv python && pip3 install httpx
-```
-
-Then copy the script:
-
-```bash
-mkdir -p ~/.local/bin
-cp pocketcli.py ~/.local/bin/pocketcli
-chmod +x ~/.local/bin/pocketcli
-```
-
-Make sure `~/.local/bin` is in your PATH.
-
----
-
-## First run
-
-```bash
-pocketcli
-```
-
-You will be asked for your Pocket Casts email and password. The auth token is saved to `~/.config/pocketcli/config.ini`, readable only by you. Your password is never stored.
-
-Other options:
-
-```bash
-pocketcli --version   # print the version
-pocketcli --keys      # print the keymap as Markdown
-pocketcli --logout    # forget the saved login
-```
-
----
+| | |
+|---|---|
+| **Sync** | Your position goes to Pocket Casts every 30s, on pause and on exit, and follows what you did on other devices |
+| **Audiobooks** | 0.5x to 3.0x, remembered per book · chapter list · time left · series that continue on their own · uploads from the terminal |
+| **Listening** | Skip silence · voice boost · volume up to 150% · sleep timer · smart rewind when you come back |
+| **Queue** | Autoplay from Up Next · add, reorder, shuffle and clear |
+| **Library** | Podcasts, new, in progress, starred, files, history · search · Discover with subscribe |
+| **Comfort** | 21 themes · layout that fits your terminal · `?` shows every key · control from other terminals and media keys |
 
 ## Keys
 
-Press `?` inside the app for this list. The tables below are generated with `pocketcli --keys`, so they always match what the app does.
+The ones you will use most. Press `?` in the app for all of them.
 
-### Playback
+| Key | Action | Key | Action |
+|-----|--------|-----|--------|
+| `Enter` | Open / play | `Space` | Play / pause |
+| `← →` | Back 15s / forward 30s | `[ ]` | Slower / faster |
+| `n N` | Next / previous chapter | `C` | Chapter list |
+| `a A` | Add to Up Next | `z` | Sleep timer |
+| `/` | Search | `q` | Quit |
+
+<details>
+<summary><b>All keys</b></summary>
+
+#### Playback
 
 | Key | Action |
 |-----|--------|
@@ -182,7 +119,7 @@ Press `?` inside the app for this list. The tables below are generated with `poc
 | `z` | Sleep timer (5 / 15 / 30 / 60 min, or end of chapter) |
 | `c` | Continue with Up Next when an episode ends: on / off |
 
-### Sound
+#### Sound
 
 | Key | Action |
 |-----|--------|
@@ -191,7 +128,7 @@ Press `?` inside the app for this list. The tables below are generated with `poc
 | `v` | Voice boost: even out quiet voices |
 | `S` | Skip silence: off / normal / medium / aggressive |
 
-### Episodes and files
+#### Episodes and files
 
 | Key | Action |
 |-----|--------|
@@ -204,7 +141,7 @@ Press `?` inside the app for this list. The tables below are generated with `poc
 | `u` | Unsubscribe from selected podcast (Podcasts tab) |
 | `x` | Delete selected file from cloud (Files tab) |
 
-### Up Next
+#### Up Next
 
 | Key | Action |
 |-----|--------|
@@ -214,7 +151,7 @@ Press `?` inside the app for this list. The tables below are generated with `poc
 | `R` | Shuffle what is queued (Up Next tab) |
 | `X` | Clear the queue, keeping the current item (Up Next tab) |
 
-### Getting around
+#### Getting around
 
 | Key | Action |
 |-----|--------|
@@ -231,60 +168,45 @@ Press `?` inside the app for this list. The tables below are generated with `poc
 | `?` | Keymap overlay |
 | `q` | Quit (saves position) |
 
-The bottom bar shows the keys for the tab you are on, and the layout follows the size of the terminal.
-
----
-
-## Control from the command line
-
-With the player running, these work from another terminal, a key binding or a status bar:
-
-```bash
-pocketcli toggle          # also: play, pause
-pocketcli next            # skip to the next item in Up Next
-pocketcli seek 30         # or: seek -30
-pocketcli status          # one line; add --json for JSON
-pocketcli status --watch  # prints again each time it changes
-```
-
-`next` takes the current item out of Up Next, as the apps do. Media keys and desktop widgets work through [mpv-mpris](https://github.com/hoyon/mpv-mpris) when it is installed.
-
----
+</details>
 
 ## Audiobooks
+
+Uploading files needs **Pocket Casts Plus**.
 
 ```bash
 pocketcli upload "Book 01 - Author - Title.m4b"   # one or more files
 pocketcli files                                   # list them and the space used
 ```
 
-The file name becomes the title. A file with a title you already have is skipped. `ffprobe` (part of ffmpeg) is used to send the length.
+The file name becomes the title, and a title you already have is skipped. `ffprobe` (part of ffmpeg) is used to send the length.
 
-Books follow each other when their names are numbered the same way: `Book 01 - Author - Title`, `Book 02 - Author - Other title`, or `Name Part 1`, `Name Part 2`. After the last one, the next file in Up Next plays. A book is never followed by a podcast.
+Books follow each other when their names are numbered the same way (`Book 01 - Author - Title`, `Book 02 - …`, or `Name Part 1`, `Name Part 2`). After the last one, the next file in Up Next plays. A book is never followed by a podcast.
 
----
+## Control from the command line
 
-## Discover
+With the player running, use these from another terminal, a key binding or a status bar:
 
-The Discover tab (`6`) shows curated lists from Pocket Casts, no search needed to get started.
+```bash
+pocketcli toggle          # also: play, pause
+pocketcli next            # next item in Up Next
+pocketcli seek 30         # or: seek -30
+pocketcli status          # one line; add --json for JSON
+pocketcli status --watch  # prints again on every change
+```
 
-- `Tab` to focus the sub-menu, then `←` `→` to switch between **Trending**, **Popular** and **Featured**
-- Press `/` to search by name or keyword via iTunes
-- Press `Enter` on any result to subscribe. `✓` marks podcasts already in your library
+`next` takes the current item out of Up Next, as the apps do. Media keys and desktop widgets work through [mpv-mpris](https://github.com/hoyon/mpv-mpris) when it is installed.
 
----
-
-## Sleep timer
-
-Press `z` while playing to open the sleep timer menu. Move with `↑↓` and confirm with `Enter`. The countdown shows as `Sleep: 14:32` on the right side of the player bar. Press `z` again to cancel.
-
----
+`pocketcli --logout` forgets the saved login. Your password is never stored, and the token in `~/.config/pocketcli/config.ini` is readable only by you.
 
 ## Themes
 
-21 built-in themes: ayu-mirage-dark, catppuccin, catppuccin-latte, dracula, ember, ethereal, everforest, flexoki-light, gruvbox, hackerman, kanagawa, matte-black, miasma, neon-blade-runner, nord, osaka-jade, ristretto, rose-pine, terminal, tokyo-night, vantablack.
+Press `t` to switch. Built in: ayu-mirage-dark, catppuccin, catppuccin-latte, dracula, ember, ethereal, everforest, flexoki-light, gruvbox, hackerman, kanagawa, matte-black, miasma, neon-blade-runner, nord, osaka-jade, ristretto, rose-pine, terminal, tokyo-night, vantablack.
 
 `terminal` uses your terminal's own palette, so it works on light and dark backgrounds.
+
+<details>
+<summary><b>Add your own theme</b></summary>
 
 To add your own, create a `.toml` file in `~/.config/pocketcli/themes/`:
 
@@ -301,22 +223,7 @@ A color can also be one of the terminal's own: `default`, `black`, `red`, `green
 
 User themes override built-ins with the same name.
 
----
-
-## Updating
-
-```bash
-# AUR
-paru -Syu pocketcli
-
-# From the repo (Arch or macOS)
-cd pocketcli && git pull && bash install-linux.sh   # or install-macos.sh
-
-# Manual, with the alias added by the installer
-pocketcli-update
-```
-
----
+</details>
 
 ## Notes
 
@@ -326,13 +233,11 @@ pocketcli-update
 - Spotify-exclusive podcasts have no public RSS feed and will not load episodes.
 - Files (audiobooks) require Pocket Casts Plus.
 
----
 
 ## Inspired by CLIAMP
 
 [CLIAMP](https://github.com/bjarneo/cliamp) is a terminal music player that proved you can have a great listening experience without sacrificing your RAM to the browser gods. Same philosophy here: less visual noise, more focus, and your computer actually stays cool.
 
----
 
 ## License
 

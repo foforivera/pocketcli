@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.13.1] - 2026-12-28
+
+### Changed
+- One installer, `install.sh`, for Linux and macOS: works with `curl | bash` or from a clone, asks for `sudo` only when something is missing, and can uninstall
+- Can be installed with `pipx` or `uv tool install`
+- Shorter, cleaner README
+
+### Fixed
+- The installers no longer add unused packages (`rich`, `click`), install into the system Python with `--break-system-packages`, or add the `pocketcli-update` alias
+
 ## [1.13.0] - 2026-12-28
 
 A much better audiobook and listening player. This release sums up 1.12.0 to 1.12.5; details below.

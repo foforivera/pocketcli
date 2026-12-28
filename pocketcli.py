@@ -4,7 +4,7 @@ pocketcli - Terminal client for Pocket Casts
 Browse podcasts, play episodes, sync progress bidirectionally.
 """
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 BUILD   = "2026-12-28"
 
 import os

@@ -5,3 +5,5 @@ __pycache__/
 config.ini
 *.tar.gz
 *.zip
+build/
+*.egg-info/

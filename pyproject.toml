@@ -1,0 +1,25 @@
+# For `pipx install git+https://github.com/foforivera/pocketcli` (or `uv tool install`)
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pocketcli"
+description = "Terminal client for Pocket Casts"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["httpx"]
+dynamic = ["version"]
+
+[project.scripts]
+pocketcli = "pocketcli:cli"
+
+[project.urls]
+Homepage = "https://github.com/foforivera/pocketcli"
+
+[tool.setuptools]
+py-modules = ["pocketcli"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pocketcli.VERSION" }
