@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.13.2] - 2026-12-28
+
+### Changed
+- README: how audiobooks came to be part of pocketcli
+
 ## [1.13.1] - 2026-12-28
 
 ### Changed

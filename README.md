@@ -172,6 +172,8 @@ The ones you will use most. Press `?` in the app for all of them.
 
 ## Audiobooks
 
+> **A note from me:** Pocket Casts is made for podcasts, and this is clearly not what it is for. Using its cloud files for audiobooks is my own twist, and it turned out to work really well: I upload a book once and my progress follows me between the terminal and my phone. That is why pocketcli has audiobook features. — Fofo
+
 Uploading files needs **Pocket Casts Plus**.
 
 ```bash
