@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.13.3] - 2026-12-29
+
+### Added
+- Series named `Saga - 01 - Book title` (or `Saga - 01`) continue on their own, even when each book has a different title
+
 ## [1.13.2] - 2026-12-28
 
 ### Changed

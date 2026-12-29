@@ -177,13 +177,22 @@ The ones you will use most. Press `?` in the app for all of them.
 Uploading files needs **Pocket Casts Plus**.
 
 ```bash
-pocketcli upload "Book 01 - Author - Title.m4b"   # one or more files
+pocketcli upload "Saga - 01 - Book title.m4b"     # one or more files
 pocketcli files                                   # list them and the space used
 ```
 
 The file name becomes the title, and a title you already have is skipped. `ffprobe` (part of ffmpeg) is used to send the length.
 
-Books follow each other when their names are numbered the same way (`Book 01 - Author - Title`, `Book 02 - …`, or `Name Part 1`, `Name Part 2`). After the last one, the next file in Up Next plays. A book is never followed by a podcast.
+### How to name your books
+
+Recommended:
+
+```text
+Saga - 01 - Book title.m4b
+Saga - 02 - Another title.m4b
+```
+
+If the books have no title of their own, `Saga - 01` is enough. Named this way they sort in order, and when one ends the next starts on its own. `Book 01 - Author - Title` and `Name Part 1` also work. After the last one, the next file in Up Next plays. A book is never followed by a podcast.
 
 ## Control from the command line
 

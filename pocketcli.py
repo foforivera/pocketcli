@@ -4,7 +4,7 @@ pocketcli - Terminal client for Pocket Casts
 Browse podcasts, play episodes, sync progress bidirectionally.
 """
 
-VERSION = "1.13.2"
+VERSION = "1.13.3"
 BUILD   = "2026-12-28"
 
 import os
@@ -559,10 +559,14 @@ _EXT_RE = re.compile(r"\.[A-Za-z0-9]{2,4}$")
 
 
 def series_key(title):
-    """(series, number) from a title like "Book 02 - Author - Name" or
-    "Name Part 2", or None when it is not numbered."""
+    """(series, number) from a title like "Saga - 02 - Name", "Saga - 02",
+    "Book 02 - Author - Name" or "Name Part 2", or None when it is not numbered."""
     stem  = _EXT_RE.sub("", (title or "").strip())
     parts = [x.strip() for x in stem.split(" - ")]
+    # "Saga - 02 - Name": the number is its own part, the name may change.
+    # Three digits at most, so that a year is not taken for a book number
+    if len(parts) > 1 and re.fullmatch(r"\d{1,3}", parts[1]):
+        return (parts[0].casefold(), ""), int(parts[1])
     first = re.match(r"^(.*?)(\d+)$", parts[0])
     if first and len(parts) > 1:
         author = parts[1] if len(parts) > 2 else ""
